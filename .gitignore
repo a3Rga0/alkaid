@@ -1,0 +1,23 @@
+# environments & secrets
+.venv/
+.env
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# fixture-local venv artifacts (generated when running the fixture test suite)
+fixtures/demo_project/uv.lock
+
+# local storage (runtime data stays local, never committed)
+logs/*.log
+logs/*.jsonl
+*.db
+
+# frontend
+node_modules/
+frontend/dist/
