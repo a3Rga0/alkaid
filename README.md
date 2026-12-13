@@ -11,7 +11,8 @@ React frontend).
 
 Early development. Current: project skeleton, provider-agnostic model
 configuration (works with any OpenAI-compatible endpoint), structured JSON
-run logging, and a model healthcheck script.
+run logging, a model healthcheck script, and a minimal LangGraph agent loop
+(model → tools → model) with a workspace-caged `read_file` tool.
 
 ## Quickstart
 
@@ -20,7 +21,8 @@ uv sync                                     # create .venv from the lockfile (Py
 cp .env.example .env                        # fill in your provider key (Windows: copy .env.example .env)
 uv run alkaid --version                     # sanity check
 uv run python scripts/model_healthcheck.py  # provider scorecard
-uv run pytest -q                            # unit tests
+uv run pytest -q                            # unit + graph tests (graph tests use a scripted fake model)
+uv run python -m alkaid.agent.run_once "Read README.md and summarize it"
 ```
 
 The healthcheck probes a provider when its key is available: either as a

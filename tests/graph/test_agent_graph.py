@@ -1,0 +1,172 @@
+"""Graph-level tests driven by a scripted fake model (no provider involved).
+
+The fake replays a fixed list of AIMessages. Its bind_tools is a no-op so
+the graph-building code path is identical to the real-model one.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import END
+
+from alkaid.agent.graph import RECURSION_LIMIT, build_agent, route_after_model
+from alkaid.agent.prompts import SYSTEM_PROMPT
+
+
+class FakeToolCallingModel(FakeMessagesListChatModel):
+    """Accepts bind_tools as a no-op and returns itself, like a bound model."""
+
+    def bind_tools(self, tools, **kwargs):  # tools are ignored: the script drives responses
+        return self
+
+
+def _call(call_id: str, **args: object) -> dict:
+    return {"name": "read_file", "args": args, "id": call_id, "type": "tool_call"}
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    (tmp_path / "README.md").write_bytes(b"alkaid demo readme\nsecond line\n")
+    return tmp_path
+
+
+def _run(responses: list[AIMessage], workspace: Path, task: str = "go") -> list:
+    graph = build_agent(FakeToolCallingModel(responses=responses), workspace)
+    result = graph.invoke({"messages": [HumanMessage(content=task)]}, {"recursion_limit": RECURSION_LIMIT})
+    return result["messages"]
+
+
+def test_plain_reply_goes_straight_to_end(workspace: Path):
+    messages = _run([AIMessage("OK")], workspace)
+    assert len(messages) == 2
+    assert isinstance(messages[-1], AIMessage)
+    assert messages[-1].content == "OK"
+    assert not messages[-1].tool_calls
+    assert not [m for m in messages if isinstance(m, ToolMessage)]
+
+
+def test_tool_call_round_trip_pairs_ids(workspace: Path):
+    messages = _run(
+        [
+            AIMessage("", tool_calls=[_call("call_1", path="README.md")]),
+            AIMessage("here is the summary"),
+        ],
+        workspace,
+    )
+    assert len(messages) == 4
+    proposed, result = messages[1], messages[2]
+    assert proposed.tool_calls[0]["id"] == "call_1"
+    assert isinstance(result, ToolMessage)
+    assert result.tool_call_id == "call_1"
+    assert result.status == "success"
+    payload = json.loads(result.content)
+    assert "demo readme" in payload["content"]
+    assert isinstance(messages[3], AIMessage)
+    assert messages[3].content == "here is the summary"
+
+
+def test_failed_read_returns_error_tool_message_and_loop_continues(workspace: Path):
+    messages = _run(
+        [
+            AIMessage("", tool_calls=[_call("call_err", path="missing.md")]),
+            AIMessage("the read failed, so I cannot summarize it"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+    error = json.loads(result.content)["error"]
+    assert error["code"] == "FILE_NOT_FOUND"
+    # The model sees the failure and still produces the final answer.
+    assert isinstance(messages[3], AIMessage)
+    assert messages[3].content == "the read failed, so I cannot summarize it"
+
+
+def test_path_escape_is_error_not_crash(workspace: Path):
+    messages = _run(
+        [
+            AIMessage("", tool_calls=[_call("call_esc", path="../outside.txt")]),
+            AIMessage("rejected"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert result.status == "error"
+    assert json.loads(result.content)["error"]["code"] == "PATH_OUTSIDE_WORKSPACE"
+
+
+def test_parallel_tool_calls_each_get_their_own_result(workspace: Path):
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call("call_a", path="README.md"),
+                    _call("call_b", path="missing.md"),
+                ],
+            ),
+            AIMessage("mixed results"),
+        ],
+        workspace,
+    )
+    tool_messages = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+    assert set(tool_messages) == {"call_a", "call_b"}
+    assert tool_messages["call_a"].status == "success"
+    assert tool_messages["call_b"].status == "error"
+
+
+def test_windowed_read_args_flow_through(workspace: Path):
+    messages = _run(
+        [
+            AIMessage("", tool_calls=[_call("call_w", path="README.md", offset=2, limit=1)]),
+            AIMessage("done"),
+        ],
+        workspace,
+    )
+    payload = json.loads(messages[2].content)
+    assert payload["content"] == "second line"
+
+
+def test_router_sends_to_tools_only_for_pending_calls(workspace: Path):
+    assert route_after_model({"messages": [HumanMessage("hi"), AIMessage("answer")]}) == END
+    with_calls = {"messages": [HumanMessage("hi"), AIMessage("", tool_calls=[_call("c1")])]}
+    assert route_after_model(with_calls) == "tools"
+    answered = {
+        "messages": [
+            HumanMessage("hi"),
+            AIMessage("", tool_calls=[_call("c1")]),
+            ToolMessage(content="{}", tool_call_id="c1"),
+        ]
+    }
+    assert route_after_model(answered) == END
+
+
+def test_model_receives_system_prompt_every_turn(workspace: Path):
+    """The honesty/grounding rules ride on the system prompt; losing them
+    must fail loudly, and the fake model ignores its input by design."""
+    seen_prompts: list[list] = []
+
+    class RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_prompts.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    fake = RecordingModel(
+        responses=[
+            AIMessage("", tool_calls=[_call("call_p", path="README.md")]),
+            AIMessage("done"),
+        ]
+    )
+    graph = build_agent(fake, workspace)
+    graph.invoke({"messages": [HumanMessage(content="go")]}, {"recursion_limit": RECURSION_LIMIT})
+
+    assert len(seen_prompts) == 2  # one prompt per model turn
+    for prompt in seen_prompts:
+        assert isinstance(prompt[0], SystemMessage)
+        assert prompt[0].content == SYSTEM_PROMPT
+    # The system prompt is prepended, never accumulated into state.
+    assert len(seen_prompts[1]) == len(seen_prompts[0]) + 2  # +AI(tool_calls) +ToolMessage
