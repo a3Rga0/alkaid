@@ -11,8 +11,11 @@ React frontend).
 
 Early development. Current: project skeleton, provider-agnostic model
 configuration (works with any OpenAI-compatible endpoint), structured JSON
-run logging, a model healthcheck script, and a minimal LangGraph agent loop
-(model → tools → model) with a workspace-caged `read_file` tool.
+run logging, a model healthcheck script, a minimal LangGraph agent loop
+(model → tools → model), and a read-only workspace toolset: file tree
+listing, windowed file reads, regex content search, and glob matching -
+every path caged to the workspace root, every failure a structured JSON
+error.
 
 ## Quickstart
 

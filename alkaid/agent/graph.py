@@ -12,6 +12,7 @@ This is the classic ReAct loop expressed as a two-node StateGraph.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import SystemMessage
@@ -22,7 +23,7 @@ from langgraph.prebuilt import ToolNode
 
 from alkaid.agent.prompts import SYSTEM_PROMPT
 from alkaid.agent.state import AgentState
-from alkaid.tools.filesystem import make_read_file_tool
+from alkaid.tools.filesystem import make_filesystem_tools
 
 RECURSION_LIMIT = 40
 """Superstep budget per run. Kept far below the library default (10007) so
@@ -31,14 +32,16 @@ Applied via the top-level ``recursion_limit`` config key, not inside
 ``configurable``."""
 
 
-def route_after_model(state: AgentState) -> str:
+def route_after_model(state: AgentState) -> Literal["tools", "__end__"]:
     """Continue to the tool executor iff the model proposed tool calls.
 
     Equivalent to langgraph.prebuilt.tools_condition, kept handwritten for
     explicit control. The router runs only after the model node, where the
     last message is the AIMessage just produced; the tools node returns to
     the model through an unconditional edge, so every call batch is followed
-    by exactly one model turn.
+    by exactly one model turn. The annotation declares the destinations
+    ("__end__" is the value langgraph's END holds) so graph introspection
+    can resolve the conditional edge's ends.
     """
     last = state["messages"][-1]
     if getattr(last, "tool_calls", None):
@@ -53,7 +56,7 @@ def build_agent(model: BaseChatModel, workspace: str | Path) -> CompiledStateGra
     implement bind_tools as a no-op returning themselves, which keeps the
     graph code identical between real and scripted-model runs.
     """
-    tools = [make_read_file_tool(workspace)]
+    tools = make_filesystem_tools(workspace)
     bound_model = model.bind_tools(tools)
     tool_executor = ToolNode(tools)
 
@@ -69,6 +72,6 @@ def build_agent(model: BaseChatModel, workspace: str | Path) -> CompiledStateGra
     builder.add_node("model", call_model)
     builder.add_node("tools", tool_executor)
     builder.add_edge(START, "model")
-    builder.add_conditional_edges("model", route_after_model)
+    builder.add_conditional_edges("model", route_after_model, ["tools", END])
     builder.add_edge("tools", "model")
     return builder.compile()

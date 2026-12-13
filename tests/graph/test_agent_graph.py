@@ -170,3 +170,113 @@ def test_model_receives_system_prompt_every_turn(workspace: Path):
         assert prompt[0].content == SYSTEM_PROMPT
     # The system prompt is prepended, never accumulated into state.
     assert len(seen_prompts[1]) == len(seen_prompts[0]) + 2  # +AI(tool_calls) +ToolMessage
+
+
+def test_list_files_round_trip_pairs_ids(workspace: Path):
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "list_files",
+                        "args": {"path": "", "max_depth": 2},
+                        "id": "call_l1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage("structure summary"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.status == "success"
+    assert result.tool_call_id == "call_l1"
+    payload = json.loads(result.content)
+    assert payload["path"] == "."
+    assert [e["path"] for e in payload["entries"]] == ["README.md"]
+    assert isinstance(messages[3], AIMessage)
+
+
+def test_search_text_round_trip_returns_matches(workspace: Path):
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "b.py").write_bytes(b"py needle\n")
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "search_text",
+                        "args": {"pattern": "needle"},
+                        "id": "call_s1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage("found it"),
+        ],
+        workspace,
+    )
+    payload = json.loads(messages[2].content)
+    assert messages[2].status == "success"
+    assert [(m["path"], m["line_number"]) for m in payload["matches"]] == [("sub/b.py", 1)]
+
+
+def test_mixed_readonly_tools_in_one_batch_pair_ids(workspace: Path):
+    (workspace / "other.md").write_bytes(b"zz\n")
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call("call_r", path="README.md"),
+                    {
+                        "name": "glob_files",
+                        "args": {"pattern": "**/*.md"},
+                        "id": "call_g",
+                        "type": "tool_call",
+                    },
+                    _call("call_m", path="missing.md"),
+                ],
+            ),
+            AIMessage("done"),
+        ],
+        workspace,
+    )
+    tool_messages = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+    assert set(tool_messages) == {"call_r", "call_g", "call_m"}
+    assert tool_messages["call_r"].status == "success"
+    glob_payload = json.loads(tool_messages["call_g"].content)
+    assert set(glob_payload["matches"]) == {"README.md", "other.md"}
+    assert tool_messages["call_m"].status == "error"
+    assert json.loads(tool_messages["call_m"].content)["error"]["code"] == "FILE_NOT_FOUND"
+
+
+def test_new_tool_error_path_flows_back_through_tool_node(workspace: Path):
+    """A structured error from one of the new tools must become a ToolMessage
+    (not a crash) and the loop must continue."""
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "list_files",
+                        "args": {"path": "../outside"},
+                        "id": "call_le",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage("rejected"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+    assert json.loads(result.content)["error"]["code"] == "PATH_OUTSIDE_WORKSPACE"
+    assert isinstance(messages[3], AIMessage)  # the loop survives the failure

@@ -213,3 +213,12 @@ def test_tool_error_payload_is_json_first_arg(root: Path):
         _read_file(root, "missing.md", 1, 0)
     payload = json.loads(exc_info.value.args[0])
     assert payload["error"]["code"] == "FILE_NOT_FOUND"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Win32 verbatim path form is Windows-specific")
+def test_verbatim_inside_workspace_is_read(root: Path):
+    """Win32 verbatim form of a domain-internal path must be accepted:
+    resolve() keeps the prefix, so the cage strips it before comparing."""
+    result = _read(root, "\\\\?\\" + str(root / "hello.txt"))
+    assert result["content"] == "l1\nl2\nl3"
+    assert result["path"] == "hello.txt"

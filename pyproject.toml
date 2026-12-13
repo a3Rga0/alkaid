@@ -1,9 +1,17 @@
 [project]
 name = "alkaid"
-version = "0.2.0"
+version = "0.3.0"
 description = "Alkaid - a Claude Code-like coding agent built on LangGraph"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "AnruiGao", email = "anruigao03@gmail.com" }]
 requires-python = ">=3.13,<3.14"
+keywords = ["agent", "coding-agent", "langgraph", "langchain"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "langgraph~=1.3.3",
     "langchain~=1.6.0",
@@ -22,6 +30,10 @@ dependencies = [
 
 [project.scripts]
 alkaid = "alkaid.cli:app"
+
+[project.urls]
+Repository = "https://github.com/a3Rga0/alkaid"
+Issues = "https://github.com/a3Rga0/alkaid/issues"
 
 [dependency-groups]
 dev = [
