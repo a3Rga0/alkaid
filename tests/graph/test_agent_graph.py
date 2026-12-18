@@ -23,8 +23,10 @@ class FakeToolCallingModel(FakeMessagesListChatModel):
         return self
 
 
-def _call(call_id: str, **args: object) -> dict:
-    return {"name": "read_file", "args": args, "id": call_id, "type": "tool_call"}
+def _call(call_id: str, name: str = "read_file", **args: object) -> dict:
+    """A tool-call dict in the shape ToolNode receives; name defaults to
+    read_file so read-side tests read as one-liners."""
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
 
 
 @pytest.fixture
@@ -255,8 +257,8 @@ def test_mixed_readonly_tools_in_one_batch_pair_ids(workspace: Path):
     assert json.loads(tool_messages["call_m"].content)["error"]["code"] == "FILE_NOT_FOUND"
 
 
-def test_new_tool_error_path_flows_back_through_tool_node(workspace: Path):
-    """A structured error from one of the new tools must become a ToolMessage
+def test_tool_error_path_flows_back_through_tool_node(workspace: Path):
+    """A structured error from any tool must become a ToolMessage
     (not a crash) and the loop must continue."""
     messages = _run(
         [
@@ -280,3 +282,152 @@ def test_new_tool_error_path_flows_back_through_tool_node(workspace: Path):
     assert result.status == "error"
     assert json.loads(result.content)["error"]["code"] == "PATH_OUTSIDE_WORKSPACE"
     assert isinstance(messages[3], AIMessage)  # the loop survives the failure
+
+
+def test_write_file_round_trip_creates_file_and_artifact(workspace: Path):
+    """A write tool call must execute through ToolNode, land the exact bytes
+    on disk, and split its response into ToolMessage content + artifact."""
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call("call_w1", name="write_file", path="notes.md", content="fresh notes\n")
+                ],
+            ),
+            AIMessage("file written"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.tool_call_id == "call_w1"
+    assert result.status == "success"
+    assert (workspace / "notes.md").read_bytes() == b"fresh notes\n"
+    payload = json.loads(result.content)
+    assert payload["action"] == "created"
+    assert "+fresh notes" in payload["diff"]
+    # The artifact half carries the same envelope for UI-side consumers.
+    assert result.artifact == payload
+
+
+def test_replace_in_file_round_trip_edits_and_verifies(workspace: Path):
+    (workspace / "app.py").write_bytes(b"def f():\n    return 1\n")
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call(
+                        "call_r1",
+                        name="replace_in_file",
+                        path="app.py",
+                        old_string="return 1",
+                        new_string="return 2",
+                    )
+                ],
+            ),
+            AIMessage("patched"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert result.status == "success"
+    assert (workspace / "app.py").read_bytes() == b"def f():\n    return 2\n"
+    assert json.loads(result.content)["replacements"] == 1
+    assert result.artifact["line_numbers"] == [2]
+
+
+def test_ambiguous_edit_is_error_and_loop_continues(workspace: Path):
+    (workspace / "dup.txt").write_bytes(b"same\nmiddle\nsame\n")
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call(
+                        "call_amb",
+                        name="replace_in_file",
+                        path="dup.txt",
+                        old_string="same",
+                        new_string="different",
+                    )
+                ],
+            ),
+            AIMessage("the edit was ambiguous, so I did nothing"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert result.status == "error"
+    assert json.loads(result.content)["error"]["code"] == "AMBIGUOUS_MATCH"
+    assert (workspace / "dup.txt").read_bytes() == b"same\nmiddle\nsame\n"
+    assert result.artifact is None  # failures carry no artifact
+    assert isinstance(messages[3], AIMessage)
+
+
+def test_multi_edit_round_trip_applies_batch(workspace: Path):
+    (workspace / "todo.txt").write_bytes(b"buy milk\nwalk dog\n")
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call(
+                        "call_me",
+                        name="multi_edit",
+                        path="todo.txt",
+                        edits=[
+                            {"old_string": "milk", "new_string": "oats"},
+                            {"old_string": "dog", "new_string": "cat"},
+                        ],
+                    )
+                ],
+            ),
+            AIMessage("both done"),
+        ],
+        workspace,
+    )
+    result = messages[2]
+    assert result.status == "success"
+    assert (workspace / "todo.txt").read_bytes() == b"buy oats\nwalk cat\n"
+    assert result.artifact["edits_applied"] == 2
+
+
+def test_parallel_same_file_edits_in_one_batch_both_land(workspace: Path):
+    """Tool calls proposed in one assistant message execute concurrently;
+    the edit tools must serialize their read-modify-write spans so neither
+    change is silently lost."""
+    markers = "marker0\n" + "\n".join(f"filler{i}" for i in range(1, 20)) + "\nmarker20\n"
+    (workspace / "markers.txt").write_bytes(markers.encode("utf-8"))
+    messages = _run(
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call(
+                        "call_p0",
+                        name="replace_in_file",
+                        path="markers.txt",
+                        old_string="marker0",
+                        new_string="changed0",
+                    ),
+                    _call(
+                        "call_p20",
+                        name="replace_in_file",
+                        path="markers.txt",
+                        old_string="marker20",
+                        new_string="changed20",
+                    ),
+                ],
+            ),
+            AIMessage("both applied"),
+        ],
+        workspace,
+    )
+    tool_messages = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+    assert set(tool_messages) == {"call_p0", "call_p20"}
+    assert all(m.status == "success" for m in tool_messages.values())
+    final = (workspace / "markers.txt").read_text(encoding="utf-8")
+    assert "changed0" in final
+    assert "changed20" in final

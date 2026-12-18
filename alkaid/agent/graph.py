@@ -23,6 +23,7 @@ from langgraph.prebuilt import ToolNode
 
 from alkaid.agent.prompts import SYSTEM_PROMPT
 from alkaid.agent.state import AgentState
+from alkaid.tools.file_edit import make_file_edit_tools
 from alkaid.tools.filesystem import make_filesystem_tools
 
 RECURSION_LIMIT = 40
@@ -54,9 +55,11 @@ def build_agent(model: BaseChatModel, workspace: str | Path) -> CompiledStateGra
 
     ``model`` is any chat model; bind_tools is called here. Test doubles may
     implement bind_tools as a no-op returning themselves, which keeps the
-    graph code identical between real and scripted-model runs.
+    graph code identical between real and scripted-model runs. The toolset
+    spans the read-only filesystem tools and the file-editing tools; every
+    proposed call runs through ToolNode unchanged.
     """
-    tools = make_filesystem_tools(workspace)
+    tools = [*make_filesystem_tools(workspace), *make_file_edit_tools(workspace)]
     bound_model = model.bind_tools(tools)
     tool_executor = ToolNode(tools)
 

@@ -7,12 +7,14 @@ Usage::
 The graph is streamed one update per superstep; each step prints a trace
 line (node name, proposed tool calls with ids, tool results with status,
 message count so far) and is also written as a structured JSON event to a
-log file under logs/. The final assistant message is printed at the end.
+log file under logs/. Successful file edits echo their unified diff into
+the trace. The final assistant message is printed at the end.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -27,6 +29,7 @@ from alkaid.agent.graph import RECURSION_LIMIT, build_agent
 from alkaid.agent.model import build_chat_model
 from alkaid.config import get_settings
 from alkaid.runlog import ev, setup_logging
+from alkaid.tools.file_edit import FILE_EDIT_TOOL_NAMES
 
 log = logging.getLogger("alkaid.run_once")
 
@@ -50,8 +53,24 @@ def _content_text(content: object) -> str:
     return str(content)
 
 
+def _diff_lines(content: str) -> list[str]:
+    """Diff lines from a successful edit-tool envelope, if any parse cleanly."""
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(payload, dict) or not payload.get("diff"):
+        return []
+    return list(payload["diff"].split("\n"))
+
+
 def _trace_lines(node: str, messages: list[BaseMessage]) -> list[str]:
-    """Human-readable trace lines for one superstep update."""
+    """Human-readable trace lines for one superstep update.
+
+    Successful file edits additionally echo the unified diff from their
+    result envelope, one trace line per diff line, so a terminal run shows
+    exactly what changed on disk.
+    """
     lines: list[str] = []
     for msg in messages:
         if isinstance(msg, AIMessage):
@@ -69,6 +88,8 @@ def _trace_lines(node: str, messages: list[BaseMessage]) -> list[str]:
                 )
             else:
                 lines.append(f"{node}: {msg.name} id={msg.tool_call_id} status={msg.status} ({len(content)} chars)")
+                if msg.name in FILE_EDIT_TOOL_NAMES:
+                    lines.extend(_diff_lines(content))
         else:
             lines.append(f"{node}: {type(msg).__name__}")
     return lines

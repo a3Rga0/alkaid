@@ -17,14 +17,12 @@ from typing import Callable
 import pytest
 from langchain_core.tools import ToolException
 
+from alkaid.tools._cage import inside_cage, normcase_plain, safe_resolve
 from alkaid.tools.filesystem import (
     _glob_files,
-    _inside_cage,
     _list_files,
-    _normcase_plain,
     _read_file,
     _search_text,
-    safe_resolve,
 )
 
 
@@ -188,6 +186,6 @@ def test_cross_drive_relative_path_is_caged(cage: Path):
 @pytest.mark.skipif(sys.platform != "win32", reason="drive-root cage is Windows-specific")
 def test_drive_root_cage_still_contains_files():
     """A cage rooted at a drive root must not double the separator."""
-    root_norm = _normcase_plain(Path("C:/"))
-    assert _inside_cage(root_norm, Path("C:/Windows/System32")) is True
-    assert _inside_cage(root_norm, Path("D:/x")) is False
+    root_norm = normcase_plain(Path("C:/"))
+    assert inside_cage(root_norm, Path("C:/Windows/System32")) is True
+    assert inside_cage(root_norm, Path("D:/x")) is False

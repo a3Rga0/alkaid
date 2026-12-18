@@ -6,7 +6,9 @@ model are resolved against that root and rejected when they escape it:
 resolution follows symlinks and directory junctions, and containment is
 checked case-insensitively on Windows with any Win32 verbatim ``\\?`` prefix
 stripped, so a domain-internal verbatim path is accepted while every
-escaping form is rejected.
+escaping form is rejected. The cage machinery (safe_resolve and the helpers
+under it) lives in the package-internal alkaid.tools._cage module, shared
+by every toolset.
 
 Errors follow one wire format everywhere:
 
@@ -33,6 +35,14 @@ import subprocess
 from pathlib import Path, PurePath
 
 from langchain_core.tools import StructuredTool, ToolException
+
+from alkaid.tools._cage import (
+    decode,
+    normcase_plain,
+    rel_posix,
+    safe_resolve,
+    tool_error,
+)
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 """Whole-file reads above this size are rejected; a window (offset/limit) is required."""
@@ -87,63 +97,6 @@ engine takes over instead."""
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 """Matches glob patterns that look like a Windows drive specification."""
 
-_VERBATIM_PREFIX = "\\\\?\\"
-_VERBATIM_UNC_PREFIX = "\\\\?\\UNC\\"
-
-
-def _tool_error(code: str, message: str) -> ToolException:
-    """Build a ToolException whose payload is a structured JSON error object.
-
-    The exception is returned, not raised, so the call site owns the raise
-    (and its "from" chaining) while this helper stays a pure factory.
-    """
-    payload = json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False)
-    return ToolException(payload)
-
-
-def _decode(data: bytes) -> tuple[str, str]:
-    """Decode file bytes tolerantly and report the codec actually applied.
-
-    Every path must be total: undecodable bytes are replaced and the label
-    says so - a raw UnicodeDecodeError here would crash the whole agent run.
-    """
-    codec = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
-    try:
-        return data.decode(codec), codec
-    except UnicodeDecodeError:
-        return data.decode(codec, errors="replace"), f"{codec} (lossy replacement)"
-
-
-def _strip_verbatim_prefix(path_str: str) -> str:
-    """Drop Win32 verbatim prefixes so plain containment comparison works.
-
-    ``\\?\\C:\\x`` becomes ``C:\\x`` and ``\\?\\UNC\\server\\share`` becomes
-    ``\\\\server\\share``; everything else is returned unchanged. resolve()
-    keeps such prefixes on Windows, and normcase does not remove them.
-    """
-    if path_str.startswith(_VERBATIM_UNC_PREFIX):
-        return "\\\\" + path_str[len(_VERBATIM_UNC_PREFIX) :]
-    if path_str.startswith(_VERBATIM_PREFIX):
-        return path_str[len(_VERBATIM_PREFIX) :]
-    return path_str
-
-
-def _normcase_plain(path: Path | str) -> str:
-    """normcase applied to a path with any verbatim prefix removed first."""
-    return os.path.normcase(_strip_verbatim_prefix(str(path)))
-
-
-def _inside_cage(root_norm: str, path: Path | str) -> bool:
-    """True iff ``path`` (already resolved) is the cage root or under it.
-
-    ``root_norm`` must be precomputed with ``_normcase_plain``. A separator is
-    appended only when needed so that drive-root cages (``E:\\``) work too.
-    """
-    cand = _normcase_plain(path)
-    sep = "" if root_norm.endswith(os.sep) else os.sep
-    return cand == root_norm or cand.startswith(root_norm + sep)
-
-
 _DIRENTRY_HAS_IS_JUNCTION = callable(getattr(os.DirEntry, "is_junction", None))
 
 
@@ -159,43 +112,16 @@ def _is_reparse_point(entry: os.DirEntry) -> bool:
     return _DIRENTRY_HAS_IS_JUNCTION and entry.is_junction()
 
 
-def safe_resolve(root: Path, path: str) -> Path:
-    """Resolve a model-supplied path against the workspace root, or reject it.
-
-    The candidate is resolved (following symlinks and junctions) and must
-    land inside the root; comparison is case-insensitive on Windows and
-    blind to verbatim prefixes. NUL bytes never reach the filesystem API.
-    Raises PATH_OUTSIDE_WORKSPACE for escapes and IO_ERROR when resolution
-    itself fails; both are structured ToolExceptions.
-    """
-    if "\x00" in path:
-        raise _tool_error("INVALID_ARGUMENT", f"path contains a NUL byte: {path!r}")
-    try:
-        root_norm = _normcase_plain(root.resolve())
-        candidate = Path(_strip_verbatim_prefix(str((root / path).resolve())))
-    except OSError as e:
-        raise _tool_error("IO_ERROR", f"cannot resolve {path!r}: {e.strerror or e}") from None
-    if not _inside_cage(root_norm, candidate):
-        raise _tool_error("PATH_OUTSIDE_WORKSPACE", f"{path!r} resolves outside the workspace root")
-    return candidate
-
-
-def _rel_posix(root: Path, candidate: Path) -> str:
-    """Workspace-relative posix path for an already-caged candidate."""
-    rel = os.path.relpath(str(candidate), str(root))
-    return rel.replace("\\", "/")
-
-
 def _resolve_existing_dir(root: Path, path: str) -> Path:
     """safe_resolve plus existence/directory checks for directory-base tools."""
     base = safe_resolve(root, path)
     try:
         if not base.exists():
-            raise _tool_error("FILE_NOT_FOUND", f"no such directory: {path or '.'}")
+            raise tool_error("FILE_NOT_FOUND", f"no such directory: {path or '.'}")
         if not base.is_dir():
-            raise _tool_error("NOT_A_DIRECTORY", f"{path or '.'} is a file, not a directory")
+            raise tool_error("NOT_A_DIRECTORY", f"{path or '.'} is a file, not a directory")
     except OSError as e:
-        raise _tool_error("IO_ERROR", f"cannot inspect {path or '.'!r}: {e.strerror or e}") from None
+        raise tool_error("IO_ERROR", f"cannot inspect {path or '.'!r}: {e.strerror or e}") from None
     return base
 
 
@@ -216,29 +142,29 @@ def _read_file(root: Path, path: str, offset: int, limit: int) -> dict:
     undecodable bytes become replacement characters.
     """
     if offset < 1:
-        raise _tool_error("INVALID_ARGUMENT", f"offset must be a 1-based line number, got {offset}")
+        raise tool_error("INVALID_ARGUMENT", f"offset must be a 1-based line number, got {offset}")
     if limit < 0:
-        raise _tool_error("INVALID_ARGUMENT", f"limit must be >= 0, got {limit}")
+        raise tool_error("INVALID_ARGUMENT", f"limit must be >= 0, got {limit}")
 
     candidate = safe_resolve(root, path)
     try:
         if not candidate.exists():
-            raise _tool_error("FILE_NOT_FOUND", f"no such file: {path}")
+            raise tool_error("FILE_NOT_FOUND", f"no such file: {path}")
         if candidate.is_dir():
-            raise _tool_error("PATH_IS_DIRECTORY", f"{path} is a directory, not a file")
+            raise tool_error("PATH_IS_DIRECTORY", f"{path} is a directory, not a file")
         file_stat = candidate.stat()
         if not stat_module.S_ISREG(file_stat.st_mode):
-            raise _tool_error(
+            raise tool_error(
                 "NOT_A_REGULAR_FILE", f"{path} is not a regular file (mode {file_stat.st_mode:o})"
             )
         if file_stat.st_size > MAX_READABLE_BYTES:
-            raise _tool_error(
+            raise tool_error(
                 "FILE_TOO_LARGE",
                 f"{path} is {file_stat.st_size} bytes, above the {MAX_READABLE_BYTES}-byte "
                 "readability ceiling; no read mode can handle it.",
             )
         if limit == 0 and file_stat.st_size > MAX_FILE_BYTES:
-            raise _tool_error(
+            raise tool_error(
                 "FILE_TOO_LARGE",
                 f"{path} is {file_stat.st_size} bytes; whole-file reads are capped at "
                 f"{MAX_FILE_BYTES}. Read it in windows with offset and limit.",
@@ -247,11 +173,11 @@ def _read_file(root: Path, path: str, offset: int, limit: int) -> dict:
     except OSError as e:
         # Locked files, permission errors, races with a deleting writer: any
         # OS-level failure must become a structured error, never a crash.
-        raise _tool_error("IO_ERROR", f"cannot read {path!r}: {e.strerror or e}") from None
+        raise tool_error("IO_ERROR", f"cannot read {path!r}: {e.strerror or e}") from None
 
     if b"\x00" in data:
-        raise _tool_error("BINARY_FILE", f"{path} contains null bytes and looks binary")
-    text, encoding = _decode(data)
+        raise tool_error("BINARY_FILE", f"{path} contains null bytes and looks binary")
+    text, encoding = decode(data)
 
     ends_with_newline = text.endswith("\n")
     lines = text.split("\n")
@@ -274,7 +200,7 @@ def _read_file(root: Path, path: str, offset: int, limit: int) -> dict:
         used += cost
 
     return {
-        "path": _rel_posix(root, candidate),
+        "path": rel_posix(root, candidate),
         "total_lines": len(lines),
         "offset": offset,
         "lines_read": len(picked),
@@ -344,7 +270,7 @@ def _list_files(root: Path, path: str, max_depth: int) -> dict:
     ignored_dirs.
     """
     if not 1 <= max_depth <= MAX_LIST_DEPTH:
-        raise _tool_error(
+        raise tool_error(
             "INVALID_ARGUMENT", f"max_depth must be between 1 and {MAX_LIST_DEPTH}, got {max_depth}"
         )
     base = _resolve_existing_dir(root, path)
@@ -363,7 +289,7 @@ def _list_files(root: Path, path: str, max_depth: int) -> dict:
         # Resolved-path memo: each distinct directory is scanned once, and
         # directory cycles (possible on exotic filesystems) cannot loop.
         try:
-            rkey = _normcase_plain(current.resolve())
+            rkey = normcase_plain(current.resolve())
         except OSError:
             continue
         if rkey in seen_dirs:
@@ -395,7 +321,7 @@ def _list_files(root: Path, path: str, max_depth: int) -> dict:
                 unreadable += 1
                 continue
             kind = "symlink" if is_link else ("dir" if is_dir else "file")
-            entries.append({"path": _rel_posix(root, Path(entry.path)), "type": kind, "size": size})
+            entries.append({"path": rel_posix(root, Path(entry.path)), "type": kind, "size": size})
             if len(entries) >= MAX_LIST_ENTRIES:
                 truncated = True
                 stop_reasons.append(f"entry cap of {MAX_LIST_ENTRIES} reached")
@@ -410,7 +336,7 @@ def _list_files(root: Path, path: str, max_depth: int) -> dict:
         stop_reasons.append(f"{unreadable} entries could not be read")
     entries.sort(key=lambda e: e["path"])
     return {
-        "path": _rel_posix(root, base) or ".",
+        "path": rel_posix(root, base) or ".",
         "max_depth": max_depth,
         "entries": entries,
         "entries_returned": len(entries),
@@ -474,7 +400,7 @@ def _collect_files(base: Path) -> tuple[list[Path], bool]:
     while stack:
         current = stack.pop()
         try:
-            rkey = _normcase_plain(current.resolve())
+            rkey = normcase_plain(current.resolve())
         except OSError:
             continue
         if rkey in seen_dirs:
@@ -518,19 +444,19 @@ def _validate_glob_pattern(pattern: str) -> str:
     matching is performed against workspace-relative paths only.
     """
     if not pattern or not pattern.strip():
-        raise _tool_error("INVALID_ARGUMENT", "pattern must not be empty")
+        raise tool_error("INVALID_ARGUMENT", "pattern must not be empty")
     if "\x00" in pattern:
-        raise _tool_error("INVALID_ARGUMENT", "pattern contains a NUL byte")
+        raise tool_error("INVALID_ARGUMENT", "pattern contains a NUL byte")
     normalized = pattern.replace("\\", "/")
     if normalized.startswith(("/", "//")) or _WIN_DRIVE_RE.match(normalized):
-        raise _tool_error(
+        raise tool_error(
             "INVALID_ARGUMENT", f"pattern must be workspace-relative, got {pattern!r}"
         )
     parts = [p for p in normalized.split("/") if p not in ("", ".")]
     if not parts:
-        raise _tool_error("INVALID_ARGUMENT", f"pattern has no components, got {pattern!r}")
+        raise tool_error("INVALID_ARGUMENT", f"pattern has no components, got {pattern!r}")
     if any(p == ".." for p in parts):
-        raise _tool_error(
+        raise tool_error(
             "INVALID_ARGUMENT", f"pattern must not contain '..' components, got {pattern!r}"
         )
     return "/".join(parts)
@@ -548,12 +474,12 @@ def _glob_files(root: Path, pattern: str, path: str) -> dict:
 
     matches: list[str] = []
     for file in files:
-        rel = _rel_posix(root, file)
+        rel = rel_posix(root, file)
         try:
             if PurePath(rel).full_match(clean_pattern):
                 matches.append(rel)
         except (re.error, ValueError) as e:
-            raise _tool_error(
+            raise tool_error(
                 "INVALID_ARGUMENT", f"invalid glob pattern {pattern!r}: {e}"
             ) from None
     matches.sort()
@@ -565,7 +491,7 @@ def _glob_files(root: Path, pattern: str, path: str) -> dict:
         notes.append(f"scan capped at {MAX_WALK_ENTRIES} entries; results may be incomplete")
     return {
         "pattern": pattern,
-        "path": _rel_posix(root, base) or ".",
+        "path": rel_posix(root, base) or ".",
         "matches": matches[:MAX_GLOB_RESULTS],
         "matches_returned": min(len(matches), MAX_GLOB_RESULTS),
         "total_matched": len(matches),
@@ -737,28 +663,28 @@ def _search_text(
     smuggle in a stale line.
     """
     if not 1 <= max_results <= MAX_SEARCH_RESULTS:
-        raise _tool_error(
+        raise tool_error(
             "INVALID_ARGUMENT",
             f"max_results must be between 1 and {MAX_SEARCH_RESULTS}, got {max_results}",
         )
     if not 0 <= context_lines <= MAX_CONTEXT_LINES:
-        raise _tool_error(
+        raise tool_error(
             "INVALID_ARGUMENT",
             f"context_lines must be between 0 and {MAX_CONTEXT_LINES}, got {context_lines}",
         )
     if "\x00" in pattern:
         # re.compile accepts the raw byte, but a subprocess argv cannot carry
         # it (the OS raises ValueError), so it is malformed input up front
-        raise _tool_error("INVALID_ARGUMENT", "pattern contains a NUL byte")
+        raise tool_error("INVALID_ARGUMENT", "pattern contains a NUL byte")
     try:
         regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
     except re.error as e:
-        raise _tool_error("INVALID_ARGUMENT", f"invalid regular expression {pattern!r}: {e}") from None
+        raise tool_error("INVALID_ARGUMENT", f"invalid regular expression {pattern!r}: {e}") from None
 
     base = _resolve_existing_dir(root, path)
     if glob_filter:
         glob_filter = _validate_glob_pattern(glob_filter)
-    base_rel = _rel_posix(root, base) or "."
+    base_rel = rel_posix(root, base) or "."
     notes: list[str] = []
 
     engine = "python"
@@ -790,7 +716,7 @@ def _search_text(
         if scan_truncated:
             notes.append(f"scan capped at {MAX_WALK_ENTRIES} entries; results may be incomplete")
         for file in files:
-            rel = _rel_posix(root, file)
+            rel = rel_posix(root, file)
             if glob_filter and not _filter_matches(rel, glob_filter):
                 continue
             try:
@@ -804,7 +730,7 @@ def _search_text(
             if b"\x00" in data:
                 binary += 1
                 continue  # binary-looking content is disclosed via the note
-            text, _codec = _decode(data)
+            text, _codec = decode(data)
             lines = text.split("\n")
             if lines and lines[-1] == "":
                 lines.pop()
@@ -844,7 +770,7 @@ def _search_text(
                         current_skip = "binary"
                         binary += 1
                     else:
-                        text, _codec = _decode(data)
+                        text, _codec = decode(data)
                         lines = text.split("\n")
                         if lines and lines[-1] == "":
                             lines.pop()

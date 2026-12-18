@@ -93,6 +93,34 @@ def _read_file_call(call_id: str, path: str) -> AIMessage:
     )
 
 
+def test_run_task_echoes_edit_diff_into_trace(workspace: Path):
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage("", tool_calls=[
+                {
+                    "name": "write_file",
+                    "args": {"path": "new.txt", "content": "hello\nworld\n"},
+                    "id": "call_w",
+                    "type": "tool_call",
+                }
+            ]),
+            AIMessage("created it"),
+        ]
+    )
+    outcome = run_task("create new.txt", workspace=str(workspace), model=model)
+    assert (workspace / "new.txt").read_bytes() == b"hello\nworld\n"
+    trace_text = "\n".join(outcome["trace"])
+    assert "--- a/new.txt" in trace_text
+    assert "+++ b/new.txt" in trace_text
+    assert "+hello" in trace_text
+    # Read-only results must not grow diff lines.
+    outcome_read = run_task("read it", workspace=str(workspace), model=FakeToolCallingModel(
+        responses=[_read_file_call("call_r", "new.txt"), AIMessage("ok")]
+    ))
+    read_trace = "\n".join(outcome_read["trace"])
+    assert "+++" not in read_trace
+
+
 def test_main_rejects_missing_workspace(tmp_path: Path, capsys):
     rc = main(["x", "--workspace", str(tmp_path / "nope")])
     assert rc == 2
