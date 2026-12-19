@@ -14,6 +14,17 @@ class AgentState(TypedDict):
     ``messages`` uses the add_messages reducer: a new message is appended,
     and a message re-sent with an id already present replaces that entry
     instead of duplicating it.
+
+    ``pending_decisions`` is the hand-off between the permission node and
+    the executor. The permission node writes one entry per proposed tool
+    call - ``{tool_call_id: {"decision": "allow"|"deny", "reason": str,
+    "rule_id": str}}`` - and the executor reads exactly that mapping,
+    replaces it with an empty dict once consumed, and NEVER re-derives a
+    verdict: human decisions (an approval given interactively) cannot be
+    recomputed from the rule table, so they must travel through state.
+    The key carries no reducer on purpose: plain overwrite semantics are
+    exactly the produce-once/consume-once protocol.
     """
 
     messages: Annotated[list[AnyMessage], add_messages]
+    pending_decisions: dict[str, dict]

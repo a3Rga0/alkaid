@@ -5,44 +5,43 @@ import logging
 from pathlib import Path
 
 import pytest
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.errors import GraphRecursionError
 
-from alkaid.agent.run_once import main, run_task
-
-
-class FakeToolCallingModel(FakeMessagesListChatModel):
-    """Accepts bind_tools as a no-op and returns itself, like a bound model."""
-
-    def bind_tools(self, tools, **kwargs):  # tools are ignored: the script drives responses
-        return self
+from alkaid.agent.run_once import _terminal_approval, main, run_task
+from alkaid.permissions.policy import PermissionPolicy
+from fakes import FakeToolCallingModel
 
 
-@pytest.fixture
-def workspace(tmp_path: Path) -> Path:
-    (tmp_path / "README.md").write_bytes(b"demo workspace readme\n")
-    return tmp_path
-
-
-def test_run_task_success_trace_and_final_state(workspace: Path, caplog):
+async def test_run_task_success_trace_and_final_state(workspace: Path, caplog):
     model = FakeToolCallingModel(
         responses=[
-            AIMessage("", tool_calls=[
-                {"name": "read_file", "args": {"path": "README.md"}, "id": "call_1", "type": "tool_call"}
-            ]),
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "read_file",
+                        "args": {"path": "README.md"},
+                        "id": "call_1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
             AIMessage("readme summary"),
         ]
     )
     echoed: list[str] = []
     caplog.set_level(logging.INFO)
-    outcome = run_task("read the readme", workspace=str(workspace), model=model, echo=echoed.append)
+    outcome = await run_task(
+        "read the readme", workspace=str(workspace), model=model, echo=echoed.append
+    )
 
     assert len(outcome["trace"]) == 3
     assert outcome["trace"] == echoed  # echo receives each line as produced
     assert "tool_call read_file" in outcome["trace"][0]
     assert "status=success" in outcome["trace"][1]
-    assert outcome["trace"][1].startswith("[2] tools: read_file id=call_1")
+    assert outcome["trace"][1].startswith("[2] executor: read_file id=call_1")
     assert "text (14 chars)" in outcome["trace"][2]
 
     assert len(outcome["messages"]) == 4
@@ -55,29 +54,39 @@ def test_run_task_success_trace_and_final_state(workspace: Path, caplog):
     assert "run.completed" in event_types
 
 
-def test_run_task_error_path_surfaces_in_trace(workspace: Path):
+async def test_run_task_error_path_surfaces_in_trace(workspace: Path):
     model = FakeToolCallingModel(
         responses=[
-            AIMessage("", tool_calls=[
-                {"name": "read_file", "args": {"path": "missing.md"}, "id": "call_e", "type": "tool_call"}
-            ]),
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "read_file",
+                        "args": {"path": "missing.md"},
+                        "id": "call_e",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
             AIMessage("it failed"),
         ]
     )
-    outcome = run_task("read the missing file", workspace=str(workspace), model=model)
+    outcome = await run_task("read the missing file", workspace=str(workspace), model=model)
     assert "status=error" in outcome["trace"][1]
     assert "FILE_NOT_FOUND" in outcome["trace"][1]
     assert json.loads(outcome["messages"][2].content)["error"]["code"] == "FILE_NOT_FOUND"
 
 
-def test_run_task_failure_logs_run_failed_and_reraises(workspace: Path, caplog):
+async def test_run_task_failure_logs_run_failed_and_reraises(workspace: Path, caplog):
     class ExplodingModel(FakeToolCallingModel):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             raise RuntimeError("provider outage")
 
     caplog.set_level(logging.INFO)
     with pytest.raises(RuntimeError, match="provider outage"):
-        run_task("anything", workspace=str(workspace), model=ExplodingModel(responses=[AIMessage("x")]))
+        await run_task(
+            "anything", workspace=str(workspace), model=ExplodingModel(responses=[AIMessage("x")])
+        )
 
     event_types = [getattr(r, "event", {}).get("type") for r in caplog.records]
     assert "run.failed" in event_types
@@ -93,7 +102,7 @@ def _read_file_call(call_id: str, path: str) -> AIMessage:
     )
 
 
-def test_run_task_echoes_edit_diff_into_trace(workspace: Path):
+async def test_run_task_echoes_edit_diff_into_trace(workspace: Path):
     model = FakeToolCallingModel(
         responses=[
             AIMessage("", tool_calls=[
@@ -107,14 +116,16 @@ def test_run_task_echoes_edit_diff_into_trace(workspace: Path):
             AIMessage("created it"),
         ]
     )
-    outcome = run_task("create new.txt", workspace=str(workspace), model=model)
+    outcome = await run_task(
+        "create new.txt", workspace=str(workspace), model=model, policy=PermissionPolicy(mode="yolo")
+    )
     assert (workspace / "new.txt").read_bytes() == b"hello\nworld\n"
     trace_text = "\n".join(outcome["trace"])
     assert "--- a/new.txt" in trace_text
     assert "+++ b/new.txt" in trace_text
     assert "+hello" in trace_text
     # Read-only results must not grow diff lines.
-    outcome_read = run_task("read it", workspace=str(workspace), model=FakeToolCallingModel(
+    outcome_read = await run_task("read it", workspace=str(workspace), model=FakeToolCallingModel(
         responses=[_read_file_call("call_r", "new.txt"), AIMessage("ok")]
     ))
     read_trace = "\n".join(outcome_read["trace"])
@@ -144,6 +155,472 @@ def test_main_success_with_injected_model(tmp_path: Path, monkeypatch, capsys):
     assert "tool_call read_file" in out
     assert "status=success" in out
     assert "all done" in out
+
+
+def test_main_yes_all_runs_write_tools(tmp_path: Path, monkeypatch, capsys):
+    """--yes-all maps to the yolo permission mode: a write tool call runs
+    where the default mode would have refused it."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "made.txt", "content": "yolo\n"},
+                        "id": "call_y",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("wrote it"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    rc = main(["create made.txt", "--workspace", str(ws), "--yes-all"])
+    assert rc == 0
+    assert (ws / "made.txt").read_bytes() == b"yolo\n"
+    assert "status=success" in capsys.readouterr().out
+
+
+def test_main_default_mode_refuses_write_tools(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "made.txt", "content": "no\n"},
+                        "id": "call_n",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("was refused"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    rc = main(["create made.txt", "--workspace", str(ws)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "PERMISSION_DENIED" in out
+    assert "approval" in out  # the policy reason, not the no-decision fallback
+    assert not (ws / "made.txt").exists()
+
+
+def test_main_permission_mode_accept_edits_runs_write_tools(tmp_path: Path, monkeypatch, capsys):
+    """--permission-mode plumbing is exercised directly (not only through
+    the --yes-all alias)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "edits.txt", "content": "edited\n"},
+                        "id": "call_e",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("edited"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    rc = main(["edit it", "--workspace", str(ws), "--permission-mode", "accept-edits"])
+    assert rc == 0
+    assert (ws / "edits.txt").read_bytes() == b"edited\n"
+
+
+def test_main_yes_all_takes_precedence_over_permission_mode(tmp_path: Path, monkeypatch, capsys):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "prec.txt", "content": "wins\n"},
+                        "id": "call_p",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("written"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    rc = main(
+        ["write it", "--workspace", str(ws), "--permission-mode", "default", "--yes-all"]
+    )
+    assert rc == 0
+    assert (ws / "prec.txt").read_bytes() == b"wins\n"
+
+
+async def test_run_task_approval_loop_allows_and_resumes(tmp_path: Path, caplog):
+    """The full loop: ask interrupts, the prompt answers allow, the run
+    resumes and completes; the audit carries approval.resumed."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    caplog.set_level(logging.INFO)
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "approved.txt", "content": "yes\n"},
+                        "id": "call_ap",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("approved and written"),
+        ]
+    )
+    prompts: list[list[dict]] = []
+
+    def approve(payloads):
+        prompts.append(payloads)
+        return [{"tool_call_id": payloads[0]["calls"][0]["tool_call_id"], "decision": "allow"}]
+
+    outcome = await run_task(
+        "write it",
+        workspace=str(ws),
+        model=model,
+        policy=PermissionPolicy(mode="default"),
+        approval_prompt=approve,
+    )
+    assert (ws / "approved.txt").read_bytes() == b"yes\n"
+    assert len(prompts) == 1
+    assert prompts[0][0]["calls"][0]["tool"] == "write_file"
+    event_types = [getattr(r, "event", {}).get("type") for r in caplog.records]
+    assert "approval.resumed" in event_types
+    resumed = next(r for r in caplog.records if r.event.get("type") == "approval.resumed")
+    assert resumed.event["decisions"][0]["decision"] == "allow"
+    assert outcome["messages"][-1].content == "approved and written"
+
+
+async def test_run_task_approval_remember_skips_the_second_ask(tmp_path: Path, monkeypatch):
+    """An 'always allow' answer persists the exact path and takes effect
+    inside the same run: the second write to that path never asks."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(
+        "alkaid.permissions.policy.PERMISSIONS_FILE", tmp_path / "permissions.json"
+    )
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "memo.txt", "content": "first\n"},
+                        "id": "call_r1",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "memo.txt", "content": "second\n"},
+                        "id": "call_r2",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("both written"),
+        ]
+    )
+    asked: list[str] = []
+
+    def approve(payloads):
+        asked.extend(call["tool_call_id"] for call in payloads[0]["calls"])
+        return [
+            {"tool_call_id": call["tool_call_id"], "decision": "allow", "remember": True}
+            for call in payloads[0]["calls"]
+        ]
+
+    await run_task(
+        "write twice",
+        workspace=str(ws),
+        model=model,
+        policy=PermissionPolicy(mode="default"),
+        approval_prompt=approve,
+    )
+    assert asked == ["call_r1"]  # the second write was remembered, not asked
+    assert (ws / "memo.txt").read_bytes() == b"second\n"
+    on_disk = json.loads((tmp_path / "permissions.json").read_text(encoding="utf-8"))
+    assert on_disk["allow"] == [{"tool": "write_file", "path": "memo.txt", "command": None}]
+
+
+async def test_run_task_approval_deny_refuses_and_unanswered_fails_closed(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    model = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "nope.txt", "content": "x\n"},
+                        "id": "call_dn",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("was refused"),
+        ]
+    )
+
+    outcome = await run_task(
+        "write it",
+        workspace=str(ws),
+        model=model,
+        policy=PermissionPolicy(mode="default"),
+        approval_prompt=lambda payloads: [{"tool_call_id": "call_dn", "decision": "deny"}],
+    )
+    error = json.loads(outcome["messages"][2].content)["error"]
+    assert error["code"] == "PERMISSION_DENIED"
+    assert "denied by the operator" in error["message"]
+    assert not (ws / "nope.txt").exists()
+
+    # An empty answer sheet also refuses - with its own provenance.
+    outcome2 = await run_task(
+        "write it again",
+        workspace=str(ws),
+        model=model,
+        policy=PermissionPolicy(mode="default"),
+        approval_prompt=lambda payloads: [],
+    )
+    error2 = json.loads(outcome2["messages"][2].content)["error"]
+    assert error2["code"] == "PERMISSION_DENIED"
+    assert "no answer received" in error2["message"]
+
+
+def test_terminal_approval_maps_choices(monkeypatch, capsys):
+    answers = iter(["a", "A", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    decisions = _terminal_approval(
+        [
+            {
+                "calls": [
+                    {"tool_call_id": "c1", "tool": "write_file", "args": {"path": "x"}, "reason": "r"},
+                    {
+                        "tool_call_id": "c2",
+                        "tool": "run_command",
+                        "args": {"command": "ls"},
+                        "reason": "r",
+                    },
+                    {"tool_call_id": "c3", "tool": "write_file", "args": {"path": "y"}, "reason": "r"},
+                ]
+            }
+        ]
+    )
+    assert decisions == [
+        {"tool_call_id": "c1", "decision": "allow", "remember": False},
+        {"tool_call_id": "c2", "decision": "allow", "remember": True},
+        {"tool_call_id": "c3", "decision": "deny"},
+    ]
+    out = capsys.readouterr().out
+    assert "approval needed (1/3): write_file" in out
+    assert "approval needed (3/3): write_file" in out
+    assert "reason: r" in out
+    assert "recorded: always allow" in out and "recorded: deny" in out
+
+
+def test_terminal_approval_fails_closed_on_eof(monkeypatch, capsys):
+    """A closed stdin denies everything instead of crashing the run."""
+
+    def closed(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+    decisions = _terminal_approval(
+        [
+            {
+                "calls": [
+                    {"tool_call_id": "c1", "tool": "write_file", "args": {"path": "x"}, "reason": "r"},
+                    {"tool_call_id": "c2", "tool": "write_file", "args": {"path": "y"}, "reason": "r"},
+                ]
+            }
+        ]
+    )
+    assert decisions == [
+        {"tool_call_id": "c1", "decision": "deny"},
+        {"tool_call_id": "c2", "decision": "deny"},
+    ]
+    assert "stdin closed" in capsys.readouterr().out
+
+
+async def test_approval_loop_is_bounded(tmp_path: Path):
+    """A model that keeps re-proposing what an approver keeps denying
+    must hit the round cap and fail, not spin forever."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    class ReproposingModel(FakeToolCallingModel):
+        turns: int = 0
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.turns += 1
+            message = AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": f"spin{self.turns}.txt", "content": "x\n"},
+                        "id": f"call_spin_{self.turns}",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    with pytest.raises(GraphRecursionError, match="approval rounds exceeded"):
+        await run_task(
+            "keep trying",
+            workspace=str(ws),
+            model=ReproposingModel(responses=[AIMessage("x")]),
+            policy=PermissionPolicy(mode="default"),
+            approval_prompt=lambda payloads: [],  # deny everything by silence
+            recursion_limit=4,
+        )
+    assert not list(ws.iterdir())  # nothing ever executed
+
+
+def test_main_non_tty_denies_without_prompting(tmp_path: Path, monkeypatch, capsys):
+    """Pinned explicitly, not by ambient capture: without a TTY the CLI
+    never asks and refuses approval-needing calls."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", type("FakeStdin", (), {"isatty": staticmethod(lambda: False)})())
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "made.txt", "content": "no\n"},
+                        "id": "call_nt",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("refused"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    def no_input(prompt=""):
+        raise AssertionError("the non-TTY path must never prompt")
+
+    monkeypatch.setattr("builtins.input", no_input)
+    rc = main(["write it", "--workspace", str(ws)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "PERMISSION_DENIED" in out and "approval" in out
+    assert not (ws / "made.txt").exists()
+
+
+def test_main_tty_prompts_and_allow_executes(tmp_path: Path, monkeypatch, capsys):
+    """With a TTY the terminal approval path runs end to end: an 'a'
+    answer executes the write."""
+    import io
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake_stdin = io.StringIO("a\n")
+    fake_stdin.isatty = lambda: True
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "tty.txt", "content": "approved\n"},
+                        "id": "call_tty",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("approved and written"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    rc = main(["write it", "--workspace", str(ws)])
+    assert rc == 0
+    assert (ws / "tty.txt").read_bytes() == b"approved\n"
+    out = capsys.readouterr().out
+    assert "approval needed (1/1)" in out
+
+
+def test_main_yes_all_never_prompts(tmp_path: Path, monkeypatch, capsys):
+    """An allowing mode never pauses for approval - the prompt is wired
+    but must not fire."""
+    import io
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake_stdin = io.StringIO()
+    fake_stdin.isatty = lambda: True
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+    fake = FakeToolCallingModel(
+        responses=[
+            AIMessage(
+                "",
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "args": {"path": "q.txt", "content": "quiet\n"},
+                        "id": "call_q",
+                        "type": "tool_call",
+                    }
+                ]
+            ),
+            AIMessage("done"),
+        ]
+    )
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    def no_input(prompt=""):
+        raise AssertionError("an allowing mode must never prompt for approval")
+
+    monkeypatch.setattr("builtins.input", no_input)
+    rc = main(["write it", "--workspace", str(ws), "--yes-all"])
+    assert rc == 0
+    assert (ws / "q.txt").read_bytes() == b"quiet\n"
 
 
 def test_main_recursion_blowup_exits_1(tmp_path: Path, monkeypatch, capsys):

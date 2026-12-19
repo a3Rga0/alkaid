@@ -34,14 +34,23 @@ _VERBATIM_PREFIX = "\\\\?\\"
 _VERBATIM_UNC_PREFIX = "\\\\?\\UNC\\"
 
 
+def error_payload(code: str, message: str) -> str:
+    """Serialize one structured error envelope in the shared wire format.
+
+    Producers that report an error as message content rather than a raised
+    ToolException (an executor refusing a call, say) build their payload
+    here, so the wire shape stays defined in exactly one place.
+    """
+    return json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False)
+
+
 def tool_error(code: str, message: str) -> ToolException:
     """Build a ToolException whose payload is a structured JSON error object.
 
     The exception is returned, not raised, so the call site owns the raise
     (and its "from" chaining) while this helper stays a pure factory.
     """
-    payload = json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False)
-    return ToolException(payload)
+    return ToolException(error_payload(code, message))
 
 
 def decode(data: bytes) -> tuple[str, str]:

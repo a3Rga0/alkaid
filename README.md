@@ -11,14 +11,19 @@ React frontend).
 
 Early development. Current: project skeleton, provider-agnostic model
 configuration (works with any OpenAI-compatible endpoint), structured JSON
-run logging, a model healthcheck script, a minimal LangGraph agent loop
-(model → tools → model), a read-only workspace toolset (file tree listing,
-windowed file reads, regex content search, glob matching), and a file
-editing toolset: atomic whole-file writes, exact in-place replacement with
-unique-match enforcement, atomic multi-edit batches, and unified diffs -
-every path caged to the workspace root (with mid-write re-verification),
-writes into .git refused, concurrent same-file edits serialized, and every
-failure still a structured JSON error.
+run logging, a model healthcheck script, a LangGraph agent loop
+(model → permission → executor → model), a read-only workspace toolset
+(file tree listing, windowed file reads, regex content search, glob
+matching), a file editing toolset (atomic whole-file writes, exact
+in-place replacement with unique-match enforcement, atomic multi-edit
+batches, unified diffs), and a shell tool (PowerShell in the workspace,
+wall-clock budgets with whole-tree kills, three-layer UTF-8 handling) -
+gated by a permission layer: read-only tools run free, edits and commands
+need approval, dangerous command shapes are refused in every mode, an
+interactive approval pauses the graph with one interrupt per batch
+("always allow" persists outside every workspace), every execution is
+claimed in an intent journal before its side effect, all paths stay caged
+to the workspace root, and every failure is a structured JSON error.
 
 ## Quickstart
 

@@ -1,1 +1,1 @@
-"""Tools the agent can propose and (subject to later permission gating) execute."""
+"""Tools the agent can propose; every call passes the permission gate before it may execute."""
