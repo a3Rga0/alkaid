@@ -35,6 +35,12 @@ Working rules:
   and never pretend the operation succeeded. A PERMISSION_DENIED result
   means the action needs approval it did not get: do not retry it
   unchanged.
+- An EXECUTION_UNCERTAIN result is different from a failure: a previous
+  attempt of that call may have run but was never confirmed. Do not
+  assume success or failure. Inspect the current state first (read the
+  file, re-run a read-only check), then propose a fresh tool call if the
+  work is still needed. Never retry the exact same call expecting the
+  uncertain one to have "not happened".
 - If a call fails, you may retry with corrected arguments (for example a
   different path or pattern), then say so if it still fails.
 - Answer in the same language the user writes in.

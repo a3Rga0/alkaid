@@ -2,15 +2,93 @@
 
 from __future__ import annotations
 
+import time
+
 import typer
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from alkaid import __version__
+from alkaid.config import get_settings
+from alkaid.runtime.storage import SqliteIntentLedger, ThreadRegistry
 
 app = typer.Typer(
     help="Alkaid - a Claude Code-like coding agent",
     no_args_is_help=True,
     add_completion=False,
 )
+
+threads_app = typer.Typer(
+    help="List and remove persisted conversation threads.",
+    no_args_is_help=True,
+)
+app.add_typer(threads_app, name="threads")
+
+
+def _db_path(db: str | None) -> str:
+    """The session file to use: an explicit --db beats the settings default."""
+    return db or get_settings().db_path
+
+
+@threads_app.command("list")
+def threads_list(
+    db: str | None = typer.Option(
+        None, "--db", help="SQLite session file (default: ALKAI_DB_PATH from settings)."
+    ),
+) -> None:
+    """List recorded threads, most recently active first."""
+    registry = ThreadRegistry(_db_path(db))
+    try:
+        rows = registry.list_threads()
+    finally:
+        registry.close()
+    if not rows:
+        typer.echo("no threads recorded yet")
+        return
+    for row in rows:
+        created = time.strftime("%Y-%m-%d %H:%M", time.localtime(row.created_at))
+        active = time.strftime("%Y-%m-%d %H:%M", time.localtime(row.last_active_at))
+        typer.echo(f"{row.thread_id}  (active {active}, created {created})")
+        typer.echo(f"    {row.title}")
+        typer.echo(f"    workspace: {row.workspace}")
+
+
+@threads_app.command("remove")
+def threads_remove(
+    thread_id: str,
+    db: str | None = typer.Option(
+        None, "--db", help="SQLite session file (default: ALKAI_DB_PATH from settings)."
+    ),
+) -> None:
+    """Remove one thread: its registry entry, journal rows, and checkpoints.
+
+    The registry row goes last: the three stores share no transaction, so
+    an interrupted removal leaves the row in place and the command can
+    simply be run again.
+    """
+    path = _db_path(db)
+    registry = ThreadRegistry(path)
+    try:
+        known = registry.workspace_for(thread_id) is not None
+    finally:
+        registry.close()
+    if not known:
+        typer.echo(f"error: no thread {thread_id!r} is recorded", err=True)
+        raise typer.Exit(1)
+    ledger = SqliteIntentLedger(path)
+    try:
+        ledger.remove_thread(thread_id)
+    finally:
+        ledger.close()
+    # The checkpointer's own tables (checkpoints, writes) go next; its
+    # sync surface suffices here, no event-loop bridge involved.
+    with SqliteSaver.from_conn_string(path) as saver:
+        saver.delete_thread(thread_id)
+    registry = ThreadRegistry(path)
+    try:
+        registry.remove(thread_id)
+    finally:
+        registry.close()
+    typer.echo(f"removed thread {thread_id}")
 
 
 @app.callback(invoke_without_command=True)

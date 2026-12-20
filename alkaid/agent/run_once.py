@@ -17,6 +17,8 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+import sqlite3
 import sys
 import time
 from collections.abc import Callable
@@ -32,9 +34,40 @@ from alkaid.agent.model import build_chat_model
 from alkaid.config import get_settings
 from alkaid.permissions.policy import PermissionMode, PermissionPolicy
 from alkaid.runlog import ev, setup_logging
+from alkaid.runtime.storage import (
+    BridgeSqliteSaver,
+    SqliteIntentLedger,
+    ThreadRegistry,
+)
 from alkaid.tools.file_edit import FILE_EDIT_TOOL_NAMES
 
 log = logging.getLogger("alkaid.run_once")
+
+
+class WorkspaceMismatchError(ValueError):
+    """A thread was resumed inside a workspace other than its own.
+
+    Subclasses ValueError so callers that only care about "the run was
+    refused" can keep catching that, while the CLI boundary can single
+    this refusal out as a usage error instead of a run failure.
+    """
+
+
+def _log_approval_resumed(decisions: list[dict]) -> None:
+    """Emit the approval.resumed audit event for one answered batch."""
+    ev(
+        log,
+        "approval.resumed",
+        decisions=[
+            {
+                "tool_call_id": d.get("tool_call_id"),
+                "decision": d.get("decision"),
+                "remember": bool(d.get("remember")),
+            }
+            for d in decisions
+            if isinstance(d, dict)
+        ],
+    )
 
 
 def _content_text(content: object) -> str:
@@ -110,6 +143,7 @@ async def run_task(
     policy: PermissionPolicy | None = None,
     thread_id: str | None = None,
     approval_prompt: Callable[[list[dict]], list[dict]] | None = None,
+    db_path: str | Path | None = None,
 ) -> dict:
     """Run one task to completion and return {messages, trace, duration_s}.
 
@@ -122,22 +156,40 @@ async def run_task(
     graph with one interrupt; the prompt receives the interrupt payloads
     and returns one decision per asked call, and the run resumes. Without
     it, approval-needing calls are refused with a reason.
+
+    ``db_path`` switches the run from in-memory to durable: checkpoints,
+    the intent journal, and the session registry all live in that SQLite
+    file, so the thread survives process restarts. The run then resumes
+    whatever state the thread is in before submitting the task - a
+    pending approval is answered first, an unfinished (crashed) run is
+    replayed first - and refuses to resume a thread that belongs to a
+    different workspace.
     """
     settings = get_settings()
     root = workspace or settings.workspace
     chat_model = model if model is not None else build_chat_model(settings)
     effective_policy = policy if policy is not None else PermissionPolicy.from_file(permission_mode)
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
-    graph = build_agent(
-        chat_model,
-        root,
-        policy=effective_policy,
-        ask_interrupts=approval_prompt is not None,
-    )
     config = {
         "recursion_limit": recursion_limit,
         "configurable": {"thread_id": thread_id or f"run_once-{stamp}"},
     }
+    tid = config["configurable"]["thread_id"]
+
+    registry: ThreadRegistry | None = None
+    ledger: SqliteIntentLedger | None = None
+    saver: BridgeSqliteSaver | None = None
+    if db_path is not None:
+        registry = ThreadRegistry(db_path)
+        ledger = SqliteIntentLedger(db_path)
+        saver = BridgeSqliteSaver(
+            sqlite3.connect(str(db_path), check_same_thread=False)
+        )
+
+    trace: list[str] = []
+    message_count = 0
+    final_state: dict | None = None
+    started = time.perf_counter()
 
     # Log the model actually in use, not the configured one: a caller may
     # inject a test double whose id differs from settings.
@@ -149,18 +201,77 @@ async def run_task(
         workspace=str(root),
         model=model_id,
         permission_mode=effective_policy.mode,
-        thread_id=config["configurable"]["thread_id"],
+        thread_id=tid,
+        db=str(db_path) if db_path is not None else None,
     )
-    trace: list[str] = []
-    message_count = 0
-    final_state: dict | None = None
-    started = time.perf_counter()
     try:
-        resume_input: dict | Command = {"messages": [HumanMessage(content=task)]}
+        if registry is not None:
+            workspace_key = str(Path(root).resolve())
+            stored_workspace = registry.workspace_for(tid)
+            if stored_workspace is not None and os.path.normcase(stored_workspace) != (
+                os.path.normcase(workspace_key)
+            ):
+                raise WorkspaceMismatchError(
+                    f"thread {tid!r} belongs to workspace {stored_workspace!r}; refusing "
+                    f"to resume it inside workspace {workspace_key!r} - use the "
+                    "original workspace or a fresh --thread id"
+                )
+            registry.register(
+                tid,
+                title=task.strip()[:80] or "(untitled task)",
+                workspace=workspace_key,
+            )
+        graph = build_agent(
+            chat_model,
+            root,
+            policy=effective_policy,
+            ledger=ledger,
+            checkpointer=saver,
+            ask_interrupts=approval_prompt is not None,
+        )
+
+        # Decide what this process feeds the thread first: a pending
+        # approval, the replay of an unfinished run, or the task itself.
+        # Reads go through the checkpointer's sync path, which works for
+        # every saver implementation.
+        snapshot = graph.get_state(config)
+        pending_approval = [
+            intr
+            for intr in snapshot.interrupts
+            if isinstance(getattr(intr, "value", None), dict)
+        ]
+        task_input: dict = {"messages": [HumanMessage(content=task)]}
+        inputs: list[dict | Command | None] = []
+        if pending_approval and approval_prompt is not None:
+            decisions = approval_prompt([intr.value for intr in pending_approval])
+            _log_approval_resumed(decisions)
+            inputs.append(Command(resume={"decisions": decisions}))
+            inputs.append(task_input)
+            ev(log, "run.resume", reason="approval_pending", thread_id=tid)
+        elif pending_approval or snapshot.next:
+            # No interactive approver, so the paused permission node
+            # replays under the current policy: default-mode asks are
+            # refused (nobody can answer), while a more permissive mode
+            # may allow them on replay. A half-finished run replays its
+            # interrupted node, where the journal decides what may
+            # re-execute. Either way the task follows as the next turn.
+            inputs.append(None)
+            inputs.append(task_input)
+            reason = "approval_pending_unanswered" if pending_approval else "unfinished_run"
+            ev(log, "run.resume", reason=reason, thread_id=tid)
+        else:
+            inputs.append(task_input)
+
         approval_rounds = 0
-        while True:
+        while inputs:
+            resume_input = inputs.pop(0)
             interrupted: list[dict] = []
-            stream = graph.astream(resume_input, config, stream_mode=["updates", "values"])
+            # durability="sync" persists each superstep before the next
+            # one starts, so a crash mid-node replays exactly that node
+            # instead of losing the step to a background save.
+            stream = graph.astream(
+                resume_input, config, stream_mode=["updates", "values"], durability="sync"
+            )
             async for mode, payload in stream:
                 if mode == "values":
                     final_state = payload
@@ -189,7 +300,7 @@ async def run_task(
                         summary="; ".join(step_lines),
                     )
             if not interrupted or approval_prompt is None:
-                break
+                continue
             # Each resume re-anchors the library's per-call step budget,
             # so the loop itself carries the run-wide bound: a model that
             # keeps re-proposing what an approver keeps denying must end,
@@ -201,20 +312,10 @@ async def run_task(
                     "approval more times than the step budget allows"
                 )
             decisions = approval_prompt(interrupted)
-            ev(
-                log,
-                "approval.resumed",
-                decisions=[
-                    {
-                        "tool_call_id": d.get("tool_call_id"),
-                        "decision": d.get("decision"),
-                        "remember": bool(d.get("remember")),
-                    }
-                    for d in decisions
-                    if isinstance(d, dict)
-                ],
-            )
-            resume_input = Command(resume={"decisions": decisions})
+            _log_approval_resumed(decisions)
+            inputs.insert(0, Command(resume={"decisions": decisions}))
+        if registry is not None:
+            registry.touch(tid)
     except Exception as e:
         duration = round(time.perf_counter() - started, 3)
         ev(
@@ -225,6 +326,13 @@ async def run_task(
             duration_s=duration,
         )
         raise
+    finally:
+        if saver is not None:
+            saver.close()
+        if ledger is not None:
+            ledger.close()
+        if registry is not None:
+            registry.close()
     duration = round(time.perf_counter() - started, 3)
     ev(log, "run.completed", message_count=message_count, duration_s=duration)
 
@@ -275,7 +383,8 @@ def _terminal_approval(payloads: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: parse arguments, install logging, run the task, exit.
 
-    Exit codes: 0 success, 1 run failure, 2 usage error (bad workspace).
+    Exit codes: 0 success, 1 run failure, 2 usage error (bad workspace or
+    database path).
     """
     # Windows: redirected stdout can default to the locale codec (e.g. gbk),
     # which cannot encode arbitrary model output; force UTF-8 with replacement
@@ -306,8 +415,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--thread",
         default=None,
-        help="Checkpoint thread id; checkpoints live in memory for this "
-        "process only, so reuse labels the checkpoint within one process.",
+        help="Conversation thread id; threads persist across processes in "
+        "the session database, so reusing an id continues that conversation "
+        "(resuming a pending approval or an unfinished run if needed). Run "
+        "one conversation at a time: concurrent runs on the same thread "
+        "are not supported.",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="SQLite file for checkpoints, the intent journal, and the "
+        "session registry (default: ALKAI_DB_PATH from settings).",
     )
     args = parser.parse_args(argv)
 
@@ -318,6 +436,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not root.is_dir():
         print(f"error: workspace {root} does not exist", file=sys.stderr)
+        return 2
+    db_path = args.db or get_settings().db_path
+    if str(db_path) == ":memory:":
+        # Three separate stores would each get a private empty database;
+        # persistence that survives nothing is not what --db promises.
+        print(
+            "error: --db :memory: cannot back persistence - name a file path",
+            file=sys.stderr,
+        )
         return 2
 
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
@@ -341,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
                 permission_mode="yolo" if args.yes_all else args.permission_mode,
                 thread_id=args.thread,
                 approval_prompt=approval,
+                db_path=db_path,
             )
         )
     except GraphRecursionError:
@@ -349,6 +477,11 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    except WorkspaceMismatchError as e:
+        # A usage-shaped refusal (resuming a thread inside a different
+        # workspace): report it as usage guidance, not as a run failure.
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except Exception as e:  # noqa: BLE001 - CLI boundary: report, don't traceback
         print(f"run failed: {type(e).__name__}: {e} (see {logfile})", file=sys.stderr)
         return 1

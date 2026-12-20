@@ -24,6 +24,13 @@ interactive approval pauses the graph with one interrupt per batch
 ("always allow" persists outside every workspace), every execution is
 claimed in an intent journal before its side effect, all paths stay caged
 to the workspace root, and every failure is a structured JSON error.
+Conversations persist locally in SQLite: checkpoints, the intent journal,
+and a session registry share one database file, so a thread resumed in a
+later process picks up where it left off - a pending approval is asked
+again, a run that died mid-execution replays with at-most-once semantics
+(a recorded outcome is reused, an unfinished one is refused as
+`EXECUTION_UNCERTAIN`), and `alkaid threads list | remove` manages the
+recorded sessions.
 
 ## Quickstart
 
@@ -34,6 +41,8 @@ uv run alkaid --version                     # sanity check
 uv run python scripts/model_healthcheck.py  # provider scorecard
 uv run pytest -q                            # unit + graph tests (graph tests use a scripted fake model)
 uv run python -m alkaid.agent.run_once "Read README.md and summarize it"
+uv run python -m alkaid.agent.run_once "Now fix the bug" --thread my-session   # resume later
+uv run alkaid threads list                                                    # recorded sessions
 ```
 
 The healthcheck probes a provider when its key is available: either as a
@@ -44,5 +53,11 @@ provider's endpoint.
 
 ## Persistence
 
-Local-first by design: all state (sessions, events, tool ledger, memory)
-will be stored in local SQLite files - no external database services.
+Local-first by design: all state lives in local SQLite files - no external
+database services. Today one session database (default `alkaid.db`, override
+with `--db` or `ALKAI_DB_PATH`) holds the conversation checkpoints, the
+intent journal that makes crash recovery at-most-once, and the session
+registry behind `alkaid threads`. Resuming a thread requires the same
+workspace it was created in; run one conversation at a time - concurrent
+runs on the same thread are not supported. Run-event storage and long-term
+memory arrive with later milestones, in the same file.

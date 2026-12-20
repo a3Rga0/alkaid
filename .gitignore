@@ -17,6 +17,8 @@ fixtures/demo_project/uv.lock
 logs/*.log
 logs/*.jsonl
 *.db
+*.db-wal
+*.db-shm
 fixtures/demo_project/logs/
 
 # frontend

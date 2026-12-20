@@ -9,6 +9,7 @@ permissive one - the tests inject whichever policy the scenario exercises.
 import json
 import logging
 import os
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from alkaid.agent.graph import RECURSION_LIMIT, build_agent, route_after_model
 from alkaid.agent.prompts import SYSTEM_PROMPT
 from alkaid.permissions.policy import PermissionPolicy
 from alkaid.runtime.ledger import IntentLedger
+from alkaid.runtime.storage import BridgeSqliteSaver, SqliteIntentLedger
 from fakes import FakeToolCallingModel
 
 
@@ -693,7 +695,8 @@ async def test_allowed_calls_are_claimed_and_completed_in_the_ledger(workspace: 
     assert records[0].tool_call_id == "call_w"
     assert records[0].tool_name == "write_file"
     assert records[0].status == "done"
-    assert records[0].result["path"] == "led.txt"
+    assert records[0].content.startswith('{"path"')
+    assert records[0].artifact["path"] == "led.txt"
 
 
 async def test_permission_audit_events_carry_their_fields(workspace: Path, caplog):
@@ -956,3 +959,114 @@ async def test_resume_allow_runs_the_side_effect_exactly_once(workspace: Path):
         pass
     # Exactly one append: a double execution would show two x lines.
     assert (workspace / "count.txt").read_text(encoding="utf-8").strip().count("x") == 1
+
+
+# ---------------------------------------------------------------------------
+# journal triage on replay: reuse and uncertain
+# ---------------------------------------------------------------------------
+
+
+def _sqlite_ledger(tmp_path: Path, thread_id: str) -> tuple:
+    """A durable journal plus the config of a thread wired to it."""
+    ledger = SqliteIntentLedger(tmp_path / "triage.db")
+    saver = BridgeSqliteSaver(
+        sqlite3.connect(str(tmp_path / "triage.db"), check_same_thread=False)
+    )
+    config = {
+        "recursion_limit": RECURSION_LIMIT,
+        "configurable": {"thread_id": thread_id},
+    }
+    return ledger, saver, config
+
+
+async def test_replayed_done_call_returns_its_recorded_result(
+    workspace: Path, tmp_path: Path, caplog
+):
+    """A call whose outcome was recorded before a crash replays as the
+    recorded ToolMessage - same content, same status - and never re-runs."""
+    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-reuse")
+    try:
+        ledger.enter("triage-reuse", "call_r", "write_file", {"path": "a.txt"})
+        ledger.done(
+            "triage-reuse",
+            "call_r",
+            '{"path": "a.txt", "action": "created"}',
+            {"path": "a.txt"},
+        )
+        graph = build_agent(
+            _scripted_write_model(("call_r", "write_file", {"path": "a.txt", "content": "1\n"})),
+            workspace,
+            policy=PermissionPolicy(mode="accept-edits"),
+            ledger=ledger,
+            checkpointer=saver,
+        )
+        with caplog.at_level(logging.INFO, logger="alkaid.agent.graph"):
+            result = await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
+        reused = [m for m in result["messages"] if isinstance(m, ToolMessage)][0]
+        assert reused.content == '{"path": "a.txt", "action": "created"}'
+        assert reused.status == "success"
+        events = [r.event["type"] for r in caplog.records if r.event.get("tool_call_id")]
+        assert "tool.reused" in events
+        assert "tool.claimed" not in events
+        assert not (workspace / "a.txt").exists()  # nothing re-ran
+    finally:
+        saver.close()
+        ledger.close()
+
+
+async def test_replayed_error_outcome_keeps_its_error_status(
+    workspace: Path, tmp_path: Path
+):
+    """A recorded error outcome must replay as an error, not as a success
+    carrying an error envelope."""
+    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-error")
+    try:
+        error_content = json.dumps(
+            {"error": {"code": "INVALID_ARGUMENT", "message": "timeout_s out of range"}}
+        )
+        ledger.enter("triage-error", "call_e", "run_command", {})
+        ledger.done("triage-error", "call_e", error_content, result_status="error")
+        graph = build_agent(
+            _scripted_write_model(("call_e", "run_command", {"command": "Write-Output x"})),
+            workspace,
+            policy=PermissionPolicy(mode="yolo"),
+            ledger=ledger,
+            checkpointer=saver,
+        )
+        result = await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
+        replayed = [m for m in result["messages"] if isinstance(m, ToolMessage)][0]
+        assert replayed.status == "error"
+        assert json.loads(replayed.content)["error"]["code"] == "INVALID_ARGUMENT"
+    finally:
+        saver.close()
+        ledger.close()
+
+
+async def test_replayed_unfinished_call_is_refused_as_uncertain(
+    workspace: Path, tmp_path: Path, caplog
+):
+    """A claim with no recorded outcome replays as a structured refusal;
+    the effect never runs and the tombstone stays."""
+    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-uncertain")
+    try:
+        ledger.enter("triage-uncertain", "call_u", "write_file", {"path": "a.txt"})
+        graph = build_agent(
+            _scripted_write_model(("call_u", "write_file", {"path": "a.txt", "content": "1\n"})),
+            workspace,
+            policy=PermissionPolicy(mode="accept-edits"),
+            ledger=ledger,
+            checkpointer=saver,
+        )
+        with caplog.at_level(logging.INFO, logger="alkaid.agent.graph"):
+            result = await graph.ainvoke({"messages": [HumanMessage(content="go")]}, config)
+        refused = [m for m in result["messages"] if isinstance(m, ToolMessage)][0]
+        assert refused.status == "error"
+        assert json.loads(refused.content)["error"]["code"] == "EXECUTION_UNCERTAIN"
+        events = [r.event["type"] for r in caplog.records if r.event.get("tool_call_id")]
+        assert "tool.uncertain" in events
+        assert "tool.claimed" not in events
+        assert not (workspace / "a.txt").exists()
+        assert ledger.lookup("triage-uncertain", "call_u").status == "running"
+    finally:
+        saver.close()
+        ledger.close()

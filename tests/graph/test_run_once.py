@@ -662,3 +662,36 @@ def test_main_recursion_blowup_exits_1(tmp_path: Path, monkeypatch, capsys):
     rc = main(["loop forever", "--workspace", str(ws)])
     assert rc == 1
     assert "recursion limit" in capsys.readouterr().err
+
+
+def test_main_rejects_memory_db(tmp_path: Path, capsys):
+    """--db :memory: would silently give each store its own empty private
+    database; the CLI refuses it before any run starts."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rc = main(["x", "--workspace", str(ws), "--db", ":memory:"])
+    assert rc == 2
+    assert "cannot back persistence" in capsys.readouterr().err
+
+
+def test_main_reports_a_workspace_mismatch_as_usage_error(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Resuming a thread inside a different workspace is guidance (exit 2),
+    not a run failure (exit 1)."""
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake = FakeToolCallingModel(responses=[AIMessage("a done")])
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    db = "sessions.db"
+    rc = main(["task a", "--workspace", str(ws_a), "--thread", "t", "--db", db])
+    assert rc == 0
+
+    rc = main(["task b", "--workspace", str(ws_b), "--thread", "t", "--db", db])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "belongs to workspace" in err

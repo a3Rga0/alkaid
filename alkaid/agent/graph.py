@@ -11,7 +11,11 @@ verdicts - denials become structured error ToolMessages, allowances are
 claimed in the intent journal and executed - and clears the mapping. The
 executor never re-derives a permission: decisions a human made
 interactively cannot be recomputed from rules, so they travel through
-state.
+state. It also never re-runs a recorded side effect: a resumed run
+re-executes the interrupted node, and the replayed call is answered from
+the journal - a completed record returns its stored content, an
+unfinished one is refused as uncertain, and only a call with no record
+runs.
 
 Every node is async and every tool invocation goes through
 ``await tool.ainvoke(tool_call_dict)``: sync-backed tools run in the
@@ -27,7 +31,6 @@ so every run is checkpointed under its thread.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections import Counter
 from pathlib import Path
@@ -36,6 +39,7 @@ from typing import Literal
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -45,8 +49,8 @@ from pydantic import ValidationError
 from alkaid.agent.prompts import SYSTEM_PROMPT
 from alkaid.agent.state import AgentState
 from alkaid.permissions.policy import PermissionPolicy, remember_entry_for
-from alkaid.runtime.ledger import IntentLedger
 from alkaid.runlog import ev
+from alkaid.runtime.ledger import IntentLedger, LedgerProtocol
 from alkaid.tools._cage import error_payload
 from alkaid.tools.file_edit import make_file_edit_tools
 from alkaid.tools.filesystem import make_filesystem_tools
@@ -59,6 +63,14 @@ RECURSION_LIMIT = 40
 a runaway tool-calling loop fails fast instead of burning steps and tokens.
 Applied via the top-level ``recursion_limit`` config key, not inside
 ``configurable``."""
+
+EXECUTION_UNCERTAIN_MESSAGE = (
+    "a previous attempt of this tool call may have run, but its outcome was "
+    "never recorded; do not assume success or failure - inspect the current "
+    "state first, then propose a fresh tool call if the work is still needed"
+)
+"""Wording of the structured refusal returned for a call whose journal
+record says the effect started but no outcome was ever recorded."""
 
 APPROVAL_RESPONSE_SCHEMA = {
     "type": "object",
@@ -104,8 +116,8 @@ def build_agent(
     workspace: str | Path,
     *,
     policy: PermissionPolicy | None = None,
-    ledger: IntentLedger | None = None,
-    checkpointer: InMemorySaver | None = None,
+    ledger: LedgerProtocol | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
     ask_interrupts: bool = False,
 ) -> CompiledStateGraph:
     """Compile the three-node agent graph (model, permission, executor).
@@ -118,6 +130,8 @@ def build_agent(
     ``policy`` defaults to the default-mode rule table, ``ledger`` to a
     fresh in-memory intent journal, and ``checkpointer`` to a fresh
     in-memory saver (a ``thread_id`` in ``configurable`` is then required).
+    A durable journal/checkpointer pair (the SQLite implementations) makes
+    the same graph resumable across process restarts.
     ``ask_interrupts`` decides what the gate does with a call that needs
     approval: pause the graph with one interrupt for the whole batch of
     pending asks (a human answers and the run resumes), or refuse it
@@ -131,7 +145,7 @@ def build_agent(
     ]
     tools_by_name = {tool.name: tool for tool in tools}
     effective_policy = policy if policy is not None else PermissionPolicy()
-    effective_ledger = ledger if ledger is not None else IntentLedger()
+    effective_ledger: LedgerProtocol = ledger if ledger is not None else IntentLedger()
 
     async def call_model(state: AgentState, config: RunnableConfig) -> dict:
         """One model turn: prepend the system prompt and return the response."""
@@ -289,10 +303,18 @@ def build_agent(
             ev(log, "perm.remember_skipped", **note)
         return {"pending_decisions": decisions}
 
-    async def executor_node(state: AgentState) -> dict:
-        """Run the allowed calls, refuse the rest, consume the decisions."""
+    async def executor_node(state: AgentState, config: RunnableConfig) -> dict:
+        """Run the allowed calls, refuse the rest, consume the decisions.
+
+        A replay of this node (a resumed run re-executes the interrupted
+        superstep) reaches ``enter`` with the original call ids: the
+        journal decides what happens next, not the policy and not a
+        guess - a recorded outcome is returned as-is, an unfinished claim
+        is refused as uncertain, and only an unclaimed call runs.
+        """
         last = state["messages"][-1]
         decisions = state.get("pending_decisions") or {}
+        thread_id = str(config["configurable"]["thread_id"])
 
         async def run_one(call: dict) -> ToolMessage:
             """Execute one tool call per its recorded decision."""
@@ -314,8 +336,28 @@ def build_agent(
                     tool_call_id=call["id"],
                     status="error",
                 )
+            outcome = effective_ledger.enter(
+                thread_id, call["id"], call["name"], dict(call["args"])
+            )
+            if outcome.action == "reuse":
+                ev(log, "tool.reused", tool_call_id=call["id"], tool=call["name"])
+                return ToolMessage(
+                    content=outcome.result_content,
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    status=outcome.result_status,
+                )
+            if outcome.action == "uncertain":
+                ev(log, "tool.uncertain", tool_call_id=call["id"], tool=call["name"])
+                return ToolMessage(
+                    content=error_payload(
+                        "EXECUTION_UNCERTAIN", EXECUTION_UNCERTAIN_MESSAGE
+                    ),
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    status="error",
+                )
             ev(log, "tool.claimed", tool_call_id=call["id"], tool=call["name"])
-            effective_ledger.claim(call["id"], call["name"], dict(call["args"]))
             try:
                 result = await tool.ainvoke(
                     {"name": call["name"], "args": call["args"], "id": call["id"], "type": "tool_call"}
@@ -331,14 +373,21 @@ def build_agent(
                     f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()[:3]
                 )
                 payload = error_payload("INVALID_ARGUMENT", f"invalid arguments: {details}")
-                effective_ledger.done(call["id"], json.loads(payload))
+                effective_ledger.done(thread_id, call["id"], payload, result_status="error")
+                ev(log, "tool.done", tool_call_id=call["id"], tool=call["name"])
                 return ToolMessage(
                     content=payload,
                     name=call["name"],
                     tool_call_id=call["id"],
                     status="error",
                 )
-            effective_ledger.done(call["id"], getattr(result, "artifact", None) or result.content)
+            effective_ledger.done(
+                thread_id,
+                call["id"],
+                result.content,
+                getattr(result, "artifact", None),
+                result_status=result.status,
+            )
             ev(log, "tool.done", tool_call_id=call["id"], tool=call["name"])
             return result
 
