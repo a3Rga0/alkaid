@@ -12,14 +12,15 @@ React frontend).
 Early development. Current: project skeleton, provider-agnostic model
 configuration (works with any OpenAI-compatible endpoint), structured JSON
 run logging, a model healthcheck script, a LangGraph agent loop
-(model → permission → executor → model), a read-only workspace toolset
-(file tree listing, windowed file reads, regex content search, glob
-matching), a file editing toolset (atomic whole-file writes, exact
-in-place replacement with unique-match enforcement, atomic multi-edit
-batches, unified diffs), and a shell tool (PowerShell in the workspace,
-wall-clock budgets with whole-tree kills, three-layer UTF-8 handling) -
-gated by a permission layer: read-only tools run free, edits and commands
-need approval, dangerous command shapes are refused in every mode, an
+(model → permission → executor → context gate → model), a read-only
+workspace toolset (file tree listing, windowed file reads, regex content
+search, glob matching, git status/diff views over fixed read-only argv),
+a file editing toolset (atomic whole-file writes, exact in-place
+replacement with unique-match enforcement, atomic multi-edit batches,
+unified diffs), and a shell tool (PowerShell in the workspace, wall-clock
+budgets with whole-tree kills, three-layer UTF-8 handling) - gated by a
+permission layer: read-only tools run free, edits and commands need
+approval, dangerous command shapes are refused in every mode, an
 interactive approval pauses the graph with one interrupt per batch
 ("always allow" persists outside every workspace), every execution is
 claimed in an intent journal before its side effect, all paths stay caged
@@ -30,7 +31,14 @@ later process picks up where it left off - a pending approval is asked
 again, a run that died mid-execution replays with at-most-once semantics
 (a recorded outcome is reused, an unfinished one is refused as
 `EXECUTION_UNCERTAIN`), and `alkaid threads list | remove` manages the
-recorded sessions.
+recorded sessions. The coding-workflow loop is closed: a full system
+prompt with tool discipline, a todo_write task list that survives
+context compaction in its own state channel, AGENTS.md project
+instructions injected per turn with their source named, a per-turn tool
+budget that stops a runaway run gracefully with a progress report, a
+repeated-failure nudge that steers the model off identical errors, and
+history compaction that trims to a token target while keeping every
+tool_call/result pair and the original task message intact.
 
 ## Quickstart
 
@@ -39,7 +47,8 @@ uv sync                                     # create .venv from the lockfile (Py
 cp .env.example .env                        # fill in your provider key (Windows: copy .env.example .env)
 uv run alkaid --version                     # sanity check
 uv run python scripts/model_healthcheck.py  # provider scorecard
-uv run pytest -q                            # unit + graph tests (graph tests use a scripted fake model)
+uv run pytest -q -m "not slow"              # unit + graph tests (scripted fake model)
+uv run pytest -q tests/integration          # real-model E2E (needs the API key; slow marker)
 uv run python -m alkaid.agent.run_once "Read README.md and summarize it"
 uv run python -m alkaid.agent.run_once "Now fix the bug" --thread my-session   # resume later
 uv run alkaid threads list                                                    # recorded sessions

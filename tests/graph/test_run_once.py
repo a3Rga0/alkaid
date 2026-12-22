@@ -623,13 +623,15 @@ def test_main_yes_all_never_prompts(tmp_path: Path, monkeypatch, capsys):
     assert (ws / "q.txt").read_bytes() == b"quiet\n"
 
 
-def test_main_recursion_blowup_exits_1(tmp_path: Path, monkeypatch, capsys):
+def test_main_runaway_loop_stops_at_tool_budget(tmp_path: Path, monkeypatch, capsys):
+    """A model that proposes a tool call on every turn is stopped by the
+    graceful tool-round budget - before the recursion backstop, and with a
+    progress report instead of an aborted run (exit 0, not 1)."""
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "README.md").write_bytes(b"loop fodder\n")
     monkeypatch.chdir(tmp_path)
 
-    # A model that proposes a tool call on every turn loops until the limit.
     # Each turn must return a FRESH AIMessage: replaying one shared object
     # would reuse its id, and add_messages would replace the earlier state
     # entry in place instead of appending, ending the "loop" immediately.
@@ -654,14 +656,21 @@ def test_main_recursion_blowup_exits_1(tmp_path: Path, monkeypatch, capsys):
             )
             return ChatResult(generations=[ChatGeneration(message=message)])
 
+    looping = LoopingModel(responses=[AIMessage("x")], path="README.md")
     monkeypatch.setattr(
         "alkaid.agent.run_once.build_chat_model",
-        lambda settings=None: LoopingModel(responses=[AIMessage("x")], path="README.md"),
+        lambda settings=None: looping,
     )
 
     rc = main(["loop forever", "--workspace", str(ws)])
-    assert rc == 1
-    assert "recursion limit" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert rc == 0
+    # The budget fired after exactly its round count, then the run ended
+    # with the synthesized report instead of a recursion abort.
+    assert captured.out.count("tool_call read_file") == 24
+    assert "budget stop report" in captured.out
+    assert "recursion limit" not in captured.err
+    assert "tool-round budget" in captured.out
 
 
 def test_main_rejects_memory_db(tmp_path: Path, capsys):

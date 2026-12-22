@@ -3,12 +3,15 @@
 Two guards: the registry hands the agent exactly the four read-only tool
 names, and the tool module's source contains no mutating filesystem calls
 at all - checked via AST, so comments and docstrings cannot mask them.
+The git views get the same discipline plus an argv guard: the only git
+subcommands reachable in code are status and diff.
 """
 
 import ast
 from pathlib import Path
 
 from alkaid.tools.filesystem import make_filesystem_tools
+from alkaid.tools.git_tools import make_git_tools
 
 READ_ONLY_TOOL_NAMES = {"read_file", "list_files", "search_text", "glob_files"}
 WRITE_TOOL_NAMES = {
@@ -117,3 +120,94 @@ def test_tool_wiring_surfaces_errors_and_documents_arguments(tmp_path: Path):
     assert tools["search_text"].tool_call_schema.model_json_schema()["required"] == ["pattern"]
     assert tools["glob_files"].tool_call_schema.model_json_schema()["required"] == ["pattern"]
     assert tools["list_files"].tool_call_schema.model_json_schema().get("required", []) == []
+
+
+def _no_mutating_file_api(source_path: Path) -> None:
+    """Assert the module at source_path never mutates the filesystem."""
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            receiver_is_os_module = isinstance(func.value, ast.Name) and func.value.id == "os"
+            mutating = func.attr in MUTATING_FILE_API or (
+                func.attr == "replace" and receiver_is_os_module
+            )
+            label = f".{func.attr}()"
+        elif isinstance(func, ast.Name):
+            mutating = func.id in MUTATING_BUILTIN_CALLS
+            label = f"{func.id}()"
+        else:
+            continue
+        if mutating:
+            raise AssertionError(
+                f"mutating call {label} in {source_path.name}: "
+                "the read-only tool module must never mutate the workspace"
+            )
+
+
+def _string_constants_excluding_docstrings(tree: ast.AST) -> set[str]:
+    """String literals in the module except docstrings and dict keys.
+
+    Dict keys name envelope fields ("branch", "entries"), not argv
+    tokens; excluding them keeps the subcommand scan about argv."""
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            first = node.body[0] if node.body else None
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                doc_ids.add(id(first.value))
+    dict_key_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    dict_key_ids.add(id(key))
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in doc_ids
+        and id(node) not in dict_key_ids
+    }
+
+
+GIT_MUTATING_SUBCOMMANDS = {
+    "add", "commit", "push", "pull", "checkout", "switch", "reset", "clean",
+    "stash", "rebase", "merge", "restore", "rm", "mv", "apply", "am", "tag",
+    "branch", "worktree", "cherry-pick", "revert", "filter-branch",
+}
+GIT_READ_SUBCOMMANDS = {"status", "diff", "--porcelain=v1", "-b", "--cached", "--"}
+
+
+def test_git_registry_hands_out_exactly_the_two_views(tmp_path: Path):
+    tools = make_git_tools(tmp_path)
+    assert {tool.name for tool in tools} == {"git_status", "git_diff"}
+    for tool in tools:
+        assert tool.handle_tool_error is True, tool.name
+        for param, spec in tool.tool_call_schema.model_json_schema()["properties"].items():
+            assert spec.get("description"), f"{tool.name}.{param} has no model-visible description"
+        assert "Returns a JSON object" in tool.description, tool.name
+
+
+def test_git_module_calls_no_mutating_file_api():
+    source = Path(__file__).parents[2] / "alkaid" / "tools" / "git_tools.py"
+    _no_mutating_file_api(source)
+
+
+def test_git_module_argv_only_reaches_read_subcommands():
+    """The only git subcommands present in code literals are the read-only
+    ones; anything mutating (add, commit, checkout, ...) must not appear
+    as an argv token anywhere in the module. Docstrings are excluded so
+    prose mentioning git concepts cannot mask or fake the check."""
+    source = Path(__file__).parents[2] / "alkaid" / "tools" / "git_tools.py"
+    constants = _string_constants_excluding_docstrings(ast.parse(source.read_text(encoding="utf-8")))
+    assert GIT_READ_SUBCOMMANDS <= constants, "the read-only argv set changed shape"
+    leaked = constants & GIT_MUTATING_SUBCOMMANDS
+    assert not leaked, f"mutating git subcommand tokens reachable in argv: {leaked}"

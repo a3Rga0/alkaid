@@ -22,7 +22,10 @@ sources:
        yolo         read=allow   write=allow command=allow
 
    (dangerous patterns still deny under yolo: they are a guardrail
-   against footguns, not a permission grant to withhold);
+   against footguns, not a permission grant to withhold). Read-only and
+   agent-state tools are mode-independent and allowed everywhere:
+   observing the workspace and updating the task list touch nothing
+   that approval exists to guard;
 4. unknown tool names fail closed as denied.
 
 The permissions file lives OUTSIDE any workspace (by default
@@ -51,8 +54,16 @@ PermissionMode = Literal["default", "accept-edits", "yolo"]
 Decision = Literal["allow", "ask", "deny"]
 """The three verdicts a proposed tool call can receive."""
 
-READ_TOOL_NAMES = frozenset({"read_file", "list_files", "search_text", "glob_files"})
-"""Tools that only observe the workspace: always allowed in every mode."""
+READ_TOOL_NAMES = frozenset(
+    {"read_file", "list_files", "search_text", "glob_files", "git_status", "git_diff"}
+)
+"""Tools that only observe the workspace - filesystem reads and read-only
+git views over fixed argv: always allowed in every mode."""
+
+STATE_TOOL_NAMES = frozenset({"todo_write"})
+"""Tools that mutate only agent-internal state (never the workspace).
+Their durability comes from the graph checkpoint, not the intent
+journal; always allowed in every mode."""
 
 WRITE_TOOL_NAMES = frozenset({"write_file", "replace_in_file", "multi_edit"})
 """Tools that modify workspace files: ask by default, allowed under
@@ -349,6 +360,12 @@ class PermissionPolicy:
         if tool_name in READ_TOOL_NAMES:
             return PermissionVerdict(
                 "allow", "read-tools", "read-only tools are always allowed"
+            )
+        if tool_name in STATE_TOOL_NAMES:
+            return PermissionVerdict(
+                "allow",
+                "state-tools",
+                "agent-state tools are always allowed; they never touch the workspace",
             )
         if tool_name in WRITE_TOOL_NAMES:
             if self.mode in ("accept-edits", "yolo"):

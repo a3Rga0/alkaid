@@ -8,12 +8,25 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
 
+def replace_todos(left: list[dict], right: list[dict]) -> list[dict]:
+    """Whole-list replacement reducer for the todo list.
+
+    The list is always sent complete (every item: content + status), so
+    merging old and new entries would resurrect items the model meant to
+    remove. A module-level pure function so the reducer stays importable
+    and deterministic across processes for checkpoint resume.
+    """
+    return right
+
+
 class AgentState(TypedDict):
     """Conversation state of the agent graph.
 
     ``messages`` uses the add_messages reducer: a new message is appended,
     and a message re-sent with an id already present replaces that entry
-    instead of duplicating it.
+    instead of duplicating it. Removals travel the same channel as
+    RemoveMessage entries (history compaction), which the reducer applies
+    by id.
 
     ``pending_decisions`` is the hand-off between the permission node and
     the executor. The permission node writes one entry per proposed tool
@@ -24,7 +37,19 @@ class AgentState(TypedDict):
     recomputed from the rule table, so they must travel through state.
     The key carries no reducer on purpose: plain overwrite semantics are
     exactly the produce-once/consume-once protocol.
+
+    ``todos`` holds the task list in its own channel, deliberately
+    separate from ``messages``: compaction may rewrite the message
+    history, but the task list must survive it untouched.
+
+    ``tool_rounds`` counts completed tool batches this user turn. It is
+    checkpointed like every channel, so a resumed run (an answered
+    approval, a replayed crash) keeps its count instead of starting over;
+    the model node resets it to zero whenever a fresh user message starts
+    a new turn.
     """
 
     messages: Annotated[list[AnyMessage], add_messages]
     pending_decisions: dict[str, dict]
+    todos: Annotated[list[dict], replace_todos]
+    tool_rounds: int

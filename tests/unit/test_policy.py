@@ -310,3 +310,38 @@ def test_stale_lock_is_broken_and_remember_proceeds(tmp_path: Path, monkeypatch)
         AllowEntry(tool="write_file", path="after-stale.txt", command=None)
     )
     assert json.loads(file.read_text(encoding="utf-8"))["allow"]
+
+
+# --- read-only git views and agent-state tools (always-allow categories) ---
+
+GIT_ARGS_CASES = [
+    ("git_status", {}),
+    ("git_diff", {}),
+    ("git_diff", {"path": "README.md", "staged": True}),
+]
+TODO_ARGS = {"todos": [{"content": "fix mean()", "status": "in_progress"}]}
+
+
+@pytest.mark.parametrize(("mode", "tool", "args"), [
+    (mode, tool, args)
+    for mode in ("default", "accept-edits", "yolo")
+    for tool, args in GIT_ARGS_CASES
+])
+def test_git_views_are_read_tools_allowed_in_every_mode(mode, tool, args):
+    verdict = PermissionPolicy(mode=mode).decide(tool, args)
+    assert verdict.decision == "allow"
+    assert verdict.rule_id == "read-tools"
+
+
+@pytest.mark.parametrize("mode", ("default", "accept-edits", "yolo"))
+def test_todo_write_is_a_state_tool_allowed_in_every_mode(mode):
+    verdict = PermissionPolicy(mode=mode).decide("todo_write", TODO_ARGS)
+    assert verdict.decision == "allow"
+    assert verdict.rule_id == "state-tools"
+
+
+def test_read_and_state_tools_produce_no_remembered_entries():
+    """Nothing about observing or task-tracking is worth persisting: an
+    always-allow category has no approval flow that could remember."""
+    for tool, args in [*GIT_ARGS_CASES, ("todo_write", TODO_ARGS)]:
+        assert remember_entry_for(tool, args) is None

@@ -1,4 +1,10 @@
-"""System prompt for the agent."""
+"""System prompt and project-instruction loading for the agent."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from alkaid.tools._cage import decode
 
 SYSTEM_PROMPT = """\
 You are Alkaid, a coding agent operating inside one workspace directory.
@@ -15,6 +21,17 @@ Workspace tools:
   atomic batch
 - run_command: run one PowerShell command in the workspace with a
   wall-clock budget; stdout, stderr, and the exit code come back as-is
+- todo_write: replace your task list (each item: content + status)
+- git_status: branch and changed files of the workspace's git working
+  tree
+- git_diff: unified diff of the workspace's unstaged (or staged) changes,
+  for all files or one path
+
+Project instructions: when a block headed "Project instructions:
+AGENTS.md" is present, it is the workspace's own AGENTS.md file. It
+describes how this project is meant to be worked on. Follow it alongside
+these rules; when the two conflict on project specifics (style, layout,
+commands), the project's instruction wins.
 
 Working rules:
 - Ground every claim about the workspace in what you actually read. List,
@@ -42,6 +59,82 @@ Working rules:
   work is still needed. Never retry the exact same call expecting the
   uncertain one to have "not happened".
 - If a call fails, you may retry with corrected arguments (for example a
-  different path or pattern), then say so if it still fails.
+  different path or pattern), then say so if it still fails. When the
+  same tool keeps failing with the same error, stop repeating it: change
+  your approach or report the blocker honestly.
+- Track multi-step work with todo_write. Whenever a task has distinct
+  phases (locate, edit, verify, summarize, ...), your FIRST tool call
+  must be todo_write with that plan; move an item to in_progress exactly
+  when you start it and to completed the moment it is verified. This
+  bookkeeping is required, not optional. Your current task list is
+  injected into every prompt as a live block - read it there instead of
+  trying to remember earlier rounds.
+- Before editing, check what is already dirty: when the workspace is a
+  git repository, git_status shows every changed file in the working
+  tree, including changes made outside this conversation. Never assume a
+  modified file is your own doing, and never undo someone else's change
+  to make yours apply.
+- You have a limited budget of tool rounds per user message. Work in the
+  smallest correct loop (locate, read, edit, verify) instead of
+  re-running commands in bulk; if the budget runs out, the run stops and
+  reports progress.
+- Older messages may be compacted away as the conversation grows. The
+  todo list survives compaction: keep it authoritative for task state
+  instead of relying on remembered details.
 - Answer in the same language the user writes in.
 """
+
+AGENTS_MD_NAME = "AGENTS.md"
+"""File name looked up at the workspace root for project instructions."""
+
+AGENTS_MD_MAX_CHARS = 65_536
+"""Character cap for the instructions block; a runaway file must not
+crowd out the conversation it is meant to guide. Applied to the decoded
+text (not raw bytes) so truncation can never split a multi-byte
+character and then misreport it as a lossy decode."""
+
+
+def load_project_instructions(root: Path) -> str | None:
+    """Read AGENTS.md from the workspace root as a system-prompt block.
+
+    Returns None when the file is absent. The block carries a source
+    header naming its origin, so the model can tell project instructions
+    from Alkaid's own prompt and the system prompt stays honest about
+    provenance. Reads beyond the character cap are truncated and
+    disclosed in the header itself; decoding is tolerant (BOM-aware,
+    lossy fallback) so no encoding quirk can crash graph construction.
+    """
+    path = root / AGENTS_MD_NAME
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    text, codec = decode(data)
+    truncated = len(text) > AGENTS_MD_MAX_CHARS
+    if truncated:
+        text = text[:AGENTS_MD_MAX_CHARS]
+    header = [f"# Project instructions: {AGENTS_MD_NAME}",
+              f"# source: {AGENTS_MD_NAME} at the workspace root"]
+    if "replacement" in codec:
+        header.append(f"# note: decoded with {codec}")
+    if truncated:
+        header.append(f"# note: truncated at {AGENTS_MD_MAX_CHARS} chars")
+    return "\n".join(header) + "\n\n" + text
+
+
+def todos_block(todos: list[dict]) -> str:
+    """Render the live task list as a prompt block.
+
+    The list lives in its own state channel, which compaction never
+    touches - but the model cannot read state directly, so the current
+    list rides on every prompt. A file the model has never seen cannot
+    be relied on; this block is how "keep the list authoritative"
+    stays true.
+    """
+    lines = [f"- [{item.get('status')}] {item.get('content')}" for item in todos]
+    return "\n".join(
+        [
+            "# Task list (live agent state; survives history compaction)",
+            *lines[:20],
+        ]
+    )

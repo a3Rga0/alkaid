@@ -25,12 +25,20 @@ from collections.abc import Callable
 from pathlib import Path
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
 from alkaid.agent.graph import RECURSION_LIMIT, build_agent
 from alkaid.agent.model import build_chat_model
+from alkaid.agent.todo import TODO_TOOL_NAME
 from alkaid.config import get_settings
 from alkaid.permissions.policy import PermissionMode, PermissionPolicy
 from alkaid.runlog import ev, setup_logging
@@ -106,15 +114,25 @@ def _trace_lines(node: str, messages: list[BaseMessage]) -> list[str]:
 
     Successful file edits additionally echo the unified diff from their
     result envelope, one trace line per diff line, so a terminal run shows
-    exactly what changed on disk.
+    exactly what changed on disk. Compaction removals are summarized as
+    one line (they are bookkeeping, not conversation), the budget-stop
+    report and the task list get readable one-liners of their own.
     """
     lines: list[str] = []
+    dropped = 0
     for msg in messages:
+        if isinstance(msg, RemoveMessage):
+            dropped += 1
+            continue
         if isinstance(msg, AIMessage):
             if msg.tool_calls:
                 for call in msg.tool_calls:
                     args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
                     lines.append(f"{node}: tool_call {call['name']}({args}) id={call['id']}")
+            elif msg.additional_kwargs.get("run_termination") == "budget":
+                lines.append(
+                    f"{node}: budget stop report ({len(_content_text(msg.content))} chars)"
+                )
             else:
                 lines.append(f"{node}: text ({len(_content_text(msg.content))} chars)")
         elif isinstance(msg, ToolMessage):
@@ -125,11 +143,22 @@ def _trace_lines(node: str, messages: list[BaseMessage]) -> list[str]:
                 )
             else:
                 summary = f"status={msg.status} ({len(content)} chars)"
+                if msg.name == TODO_TOOL_NAME:
+                    try:
+                        todos = json.loads(content).get("todos") or []
+                    except ValueError:
+                        todos = []
+                    statuses = ", ".join(str(t.get("status", "?")) for t in todos)
+                    summary = f"status=success todos={len(todos)} [{statuses}]"
                 lines.append(f"{node}: {msg.name} id={msg.tool_call_id} {summary}")
                 if msg.name in FILE_EDIT_TOOL_NAMES:
                     lines.extend(_diff_lines(content))
+        elif isinstance(msg, SystemMessage):
+            lines.append(f"{node}: system note ({len(_content_text(msg.content))} chars)")
         else:
             lines.append(f"{node}: {type(msg).__name__}")
+    if dropped:
+        lines.append(f"{node}: compacted history (dropped {dropped} messages)")
     return lines
 
 
@@ -285,7 +314,11 @@ async def run_task(
                                 interrupted.append(intr.value)
                         continue
                     new_messages = (update or {}).get("messages", [])
-                    message_count += len(new_messages)
+                    # Compaction removals are bookkeeping, not conversation:
+                    # they get a trace summary line, not message numbers.
+                    message_count += sum(
+                        1 for m in new_messages if not isinstance(m, RemoveMessage)
+                    )
                     step_lines = _trace_lines(node, new_messages)
                     for line in step_lines:
                         numbered = f"[{message_count}] {line}"
