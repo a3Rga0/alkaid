@@ -4,162 +4,44 @@ Usage::
 
     uv run python -m alkaid.agent.run_once "Read README.md and summarize it"
 
-The graph is streamed one update per superstep; each step prints a trace
-line (node name, proposed tool calls with ids, tool results with status,
-message count so far) and is also written as a structured JSON event to a
-log file under logs/. Successful file edits echo their unified diff into
-the trace. The final assistant message is printed at the end.
+The run is driven by the shared runner: the graph is streamed one update
+per superstep through the v2 multi-mode protocol and turned into run
+events; this entry point renders those as the classic terminal trace
+(node name, proposed tool calls with ids, tool results with status,
+message count so far) and prints the final assistant message at the end.
+Structured JSON events also land in a log file under logs/.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
-import os
-import sqlite3
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
-    HumanMessage,
-    RemoveMessage,
-    SystemMessage,
-    ToolMessage,
-)
+from langchain_core.messages import AIMessage
 from langgraph.errors import GraphRecursionError
-from langgraph.types import Command
 
-from alkaid.agent.graph import RECURSION_LIMIT, build_agent
+from alkaid.agent.graph import RECURSION_LIMIT
 from alkaid.agent.model import build_chat_model
-from alkaid.agent.todo import TODO_TOOL_NAME
+from alkaid.agent.runner import RunRunner, WorkspaceMismatchError
+from alkaid.agent.trace import content_text
 from alkaid.config import get_settings
 from alkaid.permissions.policy import PermissionMode, PermissionPolicy
-from alkaid.runlog import ev, setup_logging
-from alkaid.runtime.storage import (
-    BridgeSqliteSaver,
-    SqliteIntentLedger,
-    ThreadRegistry,
-)
-from alkaid.tools.file_edit import FILE_EDIT_TOOL_NAMES
+from alkaid.runlog import setup_logging
+
+__all__ = [
+    "WorkspaceMismatchError",
+    "run_task",
+    "main",
+    "content_text",
+]
 
 log = logging.getLogger("alkaid.run_once")
-
-
-class WorkspaceMismatchError(ValueError):
-    """A thread was resumed inside a workspace other than its own.
-
-    Subclasses ValueError so callers that only care about "the run was
-    refused" can keep catching that, while the CLI boundary can single
-    this refusal out as a usage error instead of a run failure.
-    """
-
-
-def _log_approval_resumed(decisions: list[dict]) -> None:
-    """Emit the approval.resumed audit event for one answered batch."""
-    ev(
-        log,
-        "approval.resumed",
-        decisions=[
-            {
-                "tool_call_id": d.get("tool_call_id"),
-                "decision": d.get("decision"),
-                "remember": bool(d.get("remember")),
-            }
-            for d in decisions
-            if isinstance(d, dict)
-        ],
-    )
-
-
-def _content_text(content: object) -> str:
-    """Best-effort plain text from message content.
-
-    Content is a str for simple replies; providers may send a list of
-    content blocks;
-    join their text parts instead of printing a Python repr.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = [
-            block.get("text", "")
-            for block in content
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
-        ]
-        if parts:
-            return "".join(parts)
-    return str(content)
-
-
-def _diff_lines(content: str) -> list[str]:
-    """Diff lines from a successful edit-tool envelope, if any parse cleanly."""
-    try:
-        payload = json.loads(content)
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(payload, dict) or not payload.get("diff"):
-        return []
-    return list(payload["diff"].split("\n"))
-
-
-def _trace_lines(node: str, messages: list[BaseMessage]) -> list[str]:
-    """Human-readable trace lines for one superstep update.
-
-    Successful file edits additionally echo the unified diff from their
-    result envelope, one trace line per diff line, so a terminal run shows
-    exactly what changed on disk. Compaction removals are summarized as
-    one line (they are bookkeeping, not conversation), the budget-stop
-    report and the task list get readable one-liners of their own.
-    """
-    lines: list[str] = []
-    dropped = 0
-    for msg in messages:
-        if isinstance(msg, RemoveMessage):
-            dropped += 1
-            continue
-        if isinstance(msg, AIMessage):
-            if msg.tool_calls:
-                for call in msg.tool_calls:
-                    args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
-                    lines.append(f"{node}: tool_call {call['name']}({args}) id={call['id']}")
-            elif msg.additional_kwargs.get("run_termination") == "budget":
-                lines.append(
-                    f"{node}: budget stop report ({len(_content_text(msg.content))} chars)"
-                )
-            else:
-                lines.append(f"{node}: text ({len(_content_text(msg.content))} chars)")
-        elif isinstance(msg, ToolMessage):
-            content = _content_text(msg.content)
-            if msg.status == "error":
-                lines.append(
-                    f"{node}: {msg.name} id={msg.tool_call_id} status=error error={content[:120]}"
-                )
-            else:
-                summary = f"status={msg.status} ({len(content)} chars)"
-                if msg.name == TODO_TOOL_NAME:
-                    try:
-                        todos = json.loads(content).get("todos") or []
-                    except ValueError:
-                        todos = []
-                    statuses = ", ".join(str(t.get("status", "?")) for t in todos)
-                    summary = f"status=success todos={len(todos)} [{statuses}]"
-                lines.append(f"{node}: {msg.name} id={msg.tool_call_id} {summary}")
-                if msg.name in FILE_EDIT_TOOL_NAMES:
-                    lines.extend(_diff_lines(content))
-        elif isinstance(msg, SystemMessage):
-            lines.append(f"{node}: system note ({len(_content_text(msg.content))} chars)")
-        else:
-            lines.append(f"{node}: {type(msg).__name__}")
-    if dropped:
-        lines.append(f"{node}: compacted history (dropped {dropped} messages)")
-    return lines
 
 
 async def run_task(
@@ -176,7 +58,6 @@ async def run_task(
 ) -> dict:
     """Run one task to completion and return {messages, trace, duration_s}.
 
-    The final state comes from the last "values" chunk of the stream.
     ``echo`` (if given) receives each trace line as it is produced. The
     permission mode selects how boldly tools may run; an explicit
     ``policy`` overrides it (tests inject theirs that way). The graph is
@@ -187,190 +68,37 @@ async def run_task(
     it, approval-needing calls are refused with a reason.
 
     ``db_path`` switches the run from in-memory to durable: checkpoints,
-    the intent journal, and the session registry all live in that SQLite
-    file, so the thread survives process restarts. The run then resumes
-    whatever state the thread is in before submitting the task - a
-    pending approval is answered first, an unfinished (crashed) run is
-    replayed first - and refuses to resume a thread that belongs to a
-    different workspace.
+    the intent journal, the session registry, and the run event store all
+    live in that SQLite file, so the thread survives process restarts.
+    The run then resumes whatever state the thread is in before
+    submitting the task - a pending approval is answered first, an
+    unfinished (crashed) run is replayed first - and refuses to resume a
+    thread that belongs to a different workspace.
     """
-    settings = get_settings()
-    root = workspace or settings.workspace
-    chat_model = model if model is not None else build_chat_model(settings)
-    effective_policy = policy if policy is not None else PermissionPolicy.from_file(permission_mode)
-    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
-    config = {
-        "recursion_limit": recursion_limit,
-        "configurable": {"thread_id": thread_id or f"run_once-{stamp}"},
-    }
-    tid = config["configurable"]["thread_id"]
-
-    registry: ThreadRegistry | None = None
-    ledger: SqliteIntentLedger | None = None
-    saver: BridgeSqliteSaver | None = None
-    if db_path is not None:
-        registry = ThreadRegistry(db_path)
-        ledger = SqliteIntentLedger(db_path)
-        saver = BridgeSqliteSaver(
-            sqlite3.connect(str(db_path), check_same_thread=False)
-        )
-
-    trace: list[str] = []
-    message_count = 0
-    final_state: dict | None = None
-    started = time.perf_counter()
-
-    # Log the model actually in use, not the configured one: a caller may
-    # inject a test double whose id differs from settings.
-    model_id = getattr(chat_model, "model_name", None) or settings.model
-    ev(
-        log,
-        "run.started",
-        task=task,
-        workspace=str(root),
-        model=model_id,
-        permission_mode=effective_policy.mode,
-        thread_id=tid,
-        db=str(db_path) if db_path is not None else None,
-    )
+    runner = RunRunner(db_path)
     try:
-        if registry is not None:
-            workspace_key = str(Path(root).resolve())
-            stored_workspace = registry.workspace_for(tid)
-            if stored_workspace is not None and os.path.normcase(stored_workspace) != (
-                os.path.normcase(workspace_key)
-            ):
-                raise WorkspaceMismatchError(
-                    f"thread {tid!r} belongs to workspace {stored_workspace!r}; refusing "
-                    f"to resume it inside workspace {workspace_key!r} - use the "
-                    "original workspace or a fresh --thread id"
-                )
-            registry.register(
-                tid,
-                title=task.strip()[:80] or "(untitled task)",
-                workspace=workspace_key,
-            )
-        graph = build_agent(
-            chat_model,
-            root,
-            policy=effective_policy,
-            ledger=ledger,
-            checkpointer=saver,
-            ask_interrupts=approval_prompt is not None,
+        # The model resolves in this module's namespace so tests (and any
+        # other embedder) keep one seam to inject a double through.
+        chat_model = model if model is not None else build_chat_model(get_settings())
+        handle = await runner.start_run(
+            task,
+            thread_id=thread_id,
+            model=chat_model,
+            policy=policy,
+            permission_mode=permission_mode,
+            approval_prompt=approval_prompt,
+            workspace=workspace,
+            recursion_limit=recursion_limit,
+            echo=echo,
         )
-
-        # Decide what this process feeds the thread first: a pending
-        # approval, the replay of an unfinished run, or the task itself.
-        # Reads go through the checkpointer's sync path, which works for
-        # every saver implementation.
-        snapshot = graph.get_state(config)
-        pending_approval = [
-            intr
-            for intr in snapshot.interrupts
-            if isinstance(getattr(intr, "value", None), dict)
-        ]
-        task_input: dict = {"messages": [HumanMessage(content=task)]}
-        inputs: list[dict | Command | None] = []
-        if pending_approval and approval_prompt is not None:
-            decisions = approval_prompt([intr.value for intr in pending_approval])
-            _log_approval_resumed(decisions)
-            inputs.append(Command(resume={"decisions": decisions}))
-            inputs.append(task_input)
-            ev(log, "run.resume", reason="approval_pending", thread_id=tid)
-        elif pending_approval or snapshot.next:
-            # No interactive approver, so the paused permission node
-            # replays under the current policy: default-mode asks are
-            # refused (nobody can answer), while a more permissive mode
-            # may allow them on replay. A half-finished run replays its
-            # interrupted node, where the journal decides what may
-            # re-execute. Either way the task follows as the next turn.
-            inputs.append(None)
-            inputs.append(task_input)
-            reason = "approval_pending_unanswered" if pending_approval else "unfinished_run"
-            ev(log, "run.resume", reason=reason, thread_id=tid)
-        else:
-            inputs.append(task_input)
-
-        approval_rounds = 0
-        while inputs:
-            resume_input = inputs.pop(0)
-            interrupted: list[dict] = []
-            # durability="sync" persists each superstep before the next
-            # one starts, so a crash mid-node replays exactly that node
-            # instead of losing the step to a background save.
-            stream = graph.astream(
-                resume_input, config, stream_mode=["updates", "values"], durability="sync"
-            )
-            async for mode, payload in stream:
-                if mode == "values":
-                    final_state = payload
-                    continue
-                for node, update in payload.items():
-                    if node == "__interrupt__":
-                        # The update is the interrupt objects themselves;
-                        # each carries the approval payload as its value.
-                        for intr in update or []:
-                            if isinstance(getattr(intr, "value", None), dict):
-                                interrupted.append(intr.value)
-                        continue
-                    new_messages = (update or {}).get("messages", [])
-                    # Compaction removals are bookkeeping, not conversation:
-                    # they get a trace summary line, not message numbers.
-                    message_count += sum(
-                        1 for m in new_messages if not isinstance(m, RemoveMessage)
-                    )
-                    step_lines = _trace_lines(node, new_messages)
-                    for line in step_lines:
-                        numbered = f"[{message_count}] {line}"
-                        trace.append(numbered)
-                        if echo is not None:
-                            echo(numbered)
-                    ev(
-                        log,
-                        "graph.update",
-                        node=node,
-                        message_count=message_count,
-                        summary="; ".join(step_lines),
-                    )
-            if not interrupted or approval_prompt is None:
-                continue
-            # Each resume re-anchors the library's per-call step budget,
-            # so the loop itself carries the run-wide bound: a model that
-            # keeps re-proposing what an approver keeps denying must end,
-            # not spin forever.
-            approval_rounds += 1
-            if approval_rounds > recursion_limit:
-                raise GraphRecursionError(
-                    f"approval rounds exceeded {recursion_limit}: the run was interrupted for "
-                    "approval more times than the step budget allows"
-                )
-            decisions = approval_prompt(interrupted)
-            _log_approval_resumed(decisions)
-            inputs.insert(0, Command(resume={"decisions": decisions}))
-        if registry is not None:
-            registry.touch(tid)
-    except Exception as e:
-        duration = round(time.perf_counter() - started, 3)
-        ev(
-            log,
-            "run.failed",
-            error=f"{type(e).__name__}: {e}",
-            message_count=message_count,
-            duration_s=duration,
-        )
-        raise
+        outcome = await runner.wait(handle.run_id)
+        return {
+            "messages": outcome["messages"],
+            "trace": outcome["trace"],
+            "duration_s": outcome["duration_s"],
+        }
     finally:
-        if saver is not None:
-            saver.close()
-        if ledger is not None:
-            ledger.close()
-        if registry is not None:
-            registry.close()
-    duration = round(time.perf_counter() - started, 3)
-    ev(log, "run.completed", message_count=message_count, duration_s=duration)
-
-    messages = (final_state or {}).get("messages", [])
-    return {"messages": messages, "trace": trace, "duration_s": duration}
+        await runner.aclose()
 
 
 def _terminal_approval(payloads: list[dict]) -> list[dict]:
@@ -457,8 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--db",
         default=None,
-        help="SQLite file for checkpoints, the intent journal, and the "
-        "session registry (default: ALKAI_DB_PATH from settings).",
+        help="SQLite file for checkpoints, the intent journal, the session "
+        "registry, and run events (default: ALKAI_DB_PATH from settings).",
     )
     args = parser.parse_args(argv)
 
@@ -480,8 +208,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    stamp_path = Path("logs")
+    stamp_path.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
-    logfile = Path("logs") / f"run_once-{stamp}.jsonl"
+    logfile = stamp_path / f"run_once-{stamp}.jsonl"
     setup_logging(logfile)
     # Third-party libraries emit INFO chatter (httpx request lines, client
     # notices) that has no place between this run's structured events.
@@ -523,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     final = outcome["messages"][-1] if outcome["messages"] else None
     if isinstance(final, AIMessage):
-        print(f"\nassistant:\n{_content_text(final.content).strip()}")
+        print(f"\nassistant:\n{content_text(final.content).strip()}")
     return 0
 
 

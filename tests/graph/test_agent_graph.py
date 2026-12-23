@@ -9,13 +9,14 @@ permissive one - the tests inject whichever policy the scenario exercises.
 import json
 import logging
 import os
-import sqlite3
 import uuid
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END
 from langgraph.types import Command
 
@@ -23,7 +24,7 @@ from alkaid.agent.graph import RECURSION_LIMIT, build_agent, route_after_model
 from alkaid.agent.prompts import SYSTEM_PROMPT
 from alkaid.permissions.policy import PermissionPolicy
 from alkaid.runtime.ledger import IntentLedger
-from alkaid.runtime.storage import BridgeSqliteSaver, SqliteIntentLedger
+from alkaid.runtime.storage import SqliteIntentLedger
 from fakes import FakeToolCallingModel
 
 
@@ -966,11 +967,11 @@ async def test_resume_allow_runs_the_side_effect_exactly_once(workspace: Path):
 # ---------------------------------------------------------------------------
 
 
-def _sqlite_ledger(tmp_path: Path, thread_id: str) -> tuple:
+async def _sqlite_ledger(tmp_path: Path, thread_id: str) -> tuple:
     """A durable journal plus the config of a thread wired to it."""
     ledger = SqliteIntentLedger(tmp_path / "triage.db")
-    saver = BridgeSqliteSaver(
-        sqlite3.connect(str(tmp_path / "triage.db"), check_same_thread=False)
+    saver = AsyncSqliteSaver(
+        await aiosqlite.connect(str(tmp_path / "triage.db"), timeout=10)
     )
     config = {
         "recursion_limit": RECURSION_LIMIT,
@@ -984,7 +985,7 @@ async def test_replayed_done_call_returns_its_recorded_result(
 ):
     """A call whose outcome was recorded before a crash replays as the
     recorded ToolMessage - same content, same status - and never re-runs."""
-    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-reuse")
+    ledger, saver, config = await _sqlite_ledger(tmp_path, "triage-reuse")
     try:
         ledger.enter("triage-reuse", "call_r", "write_file", {"path": "a.txt"})
         ledger.done(
@@ -1010,7 +1011,7 @@ async def test_replayed_done_call_returns_its_recorded_result(
         assert "tool.claimed" not in events
         assert not (workspace / "a.txt").exists()  # nothing re-ran
     finally:
-        saver.close()
+        await saver.conn.close()
         ledger.close()
 
 
@@ -1019,7 +1020,7 @@ async def test_replayed_error_outcome_keeps_its_error_status(
 ):
     """A recorded error outcome must replay as an error, not as a success
     carrying an error envelope."""
-    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-error")
+    ledger, saver, config = await _sqlite_ledger(tmp_path, "triage-error")
     try:
         error_content = json.dumps(
             {"error": {"code": "INVALID_ARGUMENT", "message": "timeout_s out of range"}}
@@ -1038,7 +1039,7 @@ async def test_replayed_error_outcome_keeps_its_error_status(
         assert replayed.status == "error"
         assert json.loads(replayed.content)["error"]["code"] == "INVALID_ARGUMENT"
     finally:
-        saver.close()
+        await saver.conn.close()
         ledger.close()
 
 
@@ -1047,7 +1048,7 @@ async def test_replayed_unfinished_call_is_refused_as_uncertain(
 ):
     """A claim with no recorded outcome replays as a structured refusal;
     the effect never runs and the tombstone stays."""
-    ledger, saver, config = _sqlite_ledger(tmp_path, "triage-uncertain")
+    ledger, saver, config = await _sqlite_ledger(tmp_path, "triage-uncertain")
     try:
         ledger.enter("triage-uncertain", "call_u", "write_file", {"path": "a.txt"})
         graph = build_agent(
@@ -1068,5 +1069,5 @@ async def test_replayed_unfinished_call_is_refused_as_uncertain(
         assert not (workspace / "a.txt").exists()
         assert ledger.lookup("triage-uncertain", "call_u").status == "running"
     finally:
-        saver.close()
+        await saver.conn.close()
         ledger.close()

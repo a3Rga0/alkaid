@@ -238,7 +238,15 @@ def build_agent(
         if state.get("todos"):
             prompt.append(SystemMessage(content=todos_block(state["todos"])))
         prompt.extend(state["messages"])
-        response = await bound_model.ainvoke(prompt, config)
+        # The model is consumed as a stream so per-token chunks reach the
+        # graph's messages stream mode; the merged result is what a plain
+        # invoke would have returned. Non-streaming models degrade to one
+        # full message, which the same accumulation handles.
+        response = None
+        async for chunk in bound_model.astream(prompt, config):
+            response = chunk if response is None else response + chunk
+        # an empty stream raises inside astream; a model that yields
+        # nothing is a provider failure, not a silent empty turn
         update: dict = {"messages": [response]}
         if state["messages"] and isinstance(state["messages"][-1], HumanMessage):
             # A fresh user message starts a new turn and re-arms the

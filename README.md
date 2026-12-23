@@ -52,6 +52,7 @@ uv run pytest -q tests/integration          # real-model E2E (needs the API key;
 uv run python -m alkaid.agent.run_once "Read README.md and summarize it"
 uv run python -m alkaid.agent.run_once "Now fix the bug" --thread my-session   # resume later
 uv run alkaid threads list                                                    # recorded sessions
+uv run python -m alkaid.server                                                # API + SSE on 127.0.0.1:8000
 ```
 
 The healthcheck probes a provider when its key is available: either as a
@@ -68,5 +69,8 @@ with `--db` or `ALKAI_DB_PATH`) holds the conversation checkpoints, the
 intent journal that makes crash recovery at-most-once, and the session
 registry behind `alkaid threads`. Resuming a thread requires the same
 workspace it was created in; run one conversation at a time - concurrent
-runs on the same thread are not supported. Run-event storage and long-term
-memory arrive with later milestones, in the same file.
+runs on the same thread are not supported. Run events persist in the same
+file too: every run's protocol events (streamed deltas, tool lifecycles,
+approval asks, terminal records) survive for replay and reconnection via
+`GET /api/threads/{id}/events?after=<seq>`. Long-term memory arrives with a
+later milestone.

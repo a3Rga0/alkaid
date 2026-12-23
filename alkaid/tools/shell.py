@@ -227,35 +227,54 @@ async def _run_command(root: Path, command: str, timeout_s: int | None) -> tuple
     # and awaiting the SAME task delivers whatever had reached the pipe.
     comm = asyncio.ensure_future(proc.communicate())
     started = time.monotonic()
-    done, _pending = await asyncio.wait({comm}, timeout=effective_timeout)
-    timed_out = comm not in done
-    capture_abandoned = False
-    if timed_out:
-        await _kill_tree(proc.pid)
-        if not comm.done():
-            # The tree kill could not reap the shell (unusual); kill the
-            # shell itself so the pipes close and the capture below ends.
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        # A descendant orphaned by an exited parent survives the tree
-        # walk and keeps the pipe write end open, so the pipes may never
-        # reach EOF. The budget must still hold: past a short grace our
-        # end of the pipes is closed - which also completes the capture
-        # task with whatever was already read - and the capture is marked
-        # abandoned rather than awaited forever.
-        done, _pending = await asyncio.wait({comm}, timeout=CAPTURE_GRACE_S)
-        if comm not in done:
-            # Process._transport is not public API; the guarded getattr
-            # keeps the cleanup best-effort rather than load-bearing.
-            transport = getattr(proc, "_transport", None)
-            if transport is not None:
-                transport.close()
-            done, _pending = await asyncio.wait({comm}, timeout=1.0)
+    try:
+        done, _pending = await asyncio.wait({comm}, timeout=effective_timeout)
+        timed_out = comm not in done
+        capture_abandoned = False
+        if timed_out:
+            await _kill_tree(proc.pid)
+            if not comm.done():
+                # The tree kill could not reap the shell (unusual); kill the
+                # shell itself so the pipes close and the capture below ends.
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            # A descendant orphaned by an exited parent survives the tree
+            # walk and keeps the pipe write end open, so the pipes may never
+            # reach EOF. The budget must still hold: past a short grace our
+            # end of the pipes is closed - which also completes the capture
+            # task with whatever was already read - and the capture is marked
+            # abandoned rather than awaited forever.
+            done, _pending = await asyncio.wait({comm}, timeout=CAPTURE_GRACE_S)
             if comm not in done:
-                comm.cancel()
-            capture_abandoned = True
+                # Process._transport is not public API; the guarded getattr
+                # keeps the cleanup best-effort rather than load-bearing.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    transport.close()
+                done, _pending = await asyncio.wait({comm}, timeout=1.0)
+                if comm not in done:
+                    comm.cancel()
+                capture_abandoned = True
+    except asyncio.CancelledError:
+        # The run was cancelled while the command executed (during the
+        # initial wait or the post-timeout capture grace): reap the whole
+        # tree so no orphan keeps running (or holds the pipes) after the
+        # driving task is gone, then let the cancellation continue on its
+        # way. The kill is itself protected: a second cancellation must
+        # not skip it.
+        try:
+            await _kill_tree(proc.pid)
+        except asyncio.CancelledError:
+            try:
+                await _kill_tree(proc.pid)
+            except BaseException:
+                pass
+        except BaseException:
+            pass
+        comm.cancel()
+        raise
     try:
         out_bytes, err_bytes = comm.result()
     except (OSError, asyncio.CancelledError) as e:

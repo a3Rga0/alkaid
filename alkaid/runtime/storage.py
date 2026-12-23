@@ -8,13 +8,11 @@ the executor from the event loop's thread; the registry is written by the
 run entry point. WAL mode is a property of the file, so the checkpointer
 enabling it covers every connection opened afterwards.
 
-``BridgeSqliteSaver`` exists because the graph runs on the event loop
-while the sync SQLite saver refuses async calls by design: every async
-method delegates its sync implementation to a worker thread. The
-connection is opened ``check_same_thread=False`` and the base class
-serializes cursor access behind a lock, so thread-pool use is safe. A
-native async saver (an aiosqlite implementation) can replace this class
-without any protocol change.
+The checkpointer is the native async saver (``AsyncSqliteSaver`` over
+aiosqlite); :func:`open_checkpointer` is its canonical lifecycle: the
+connection opens with the same busy-wait ceiling the journal and registry
+use, the saver is constructed inside the driving event loop, and closing
+drains the aiosqlite worker queue before its (non-daemon) thread stops.
 """
 
 from __future__ import annotations
@@ -23,18 +21,14 @@ import asyncio
 import json
 import sqlite3
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
-from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import (
-    ChannelVersions,
-    Checkpoint,
-    CheckpointMetadata,
-    CheckpointTuple,
-)
-from langgraph.checkpoint.sqlite import SqliteSaver
+import aiosqlite
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from alkaid.runtime.ledger import ClaimOutcome, LedgerRecord
 
@@ -93,54 +87,40 @@ def _json_text(value: Any) -> str:
         return json.dumps(repr(value), ensure_ascii=False)
 
 
-class BridgeSqliteSaver(SqliteSaver):
-    """The sync SQLite saver driven from an event loop through worker threads.
+@asynccontextmanager
+async def open_checkpointer(db_path: str | Path) -> AsyncIterator[AsyncSqliteSaver]:
+    """Yield the async checkpoint saver on one database file, then close it.
 
-    Every async-surface call delegates its sync implementation to a worker
-    thread. The base class serializes cursor access behind ``self.lock``,
-    so concurrent calls from the loop's thread pool stay safe; ``close``
-    takes the same lock, so a checkpoint save still in flight (a worker
-    thread is not cancellable) finishes before the connection closes.
+    The connection is opened with the same busy-wait ceiling the journal
+    and registry connections use, and the saver must be constructed in
+    the event loop that will drive the graph: its sync surface routes
+    through the loop captured at construction, and calling that surface
+    from the loop's own thread is refused (reads) or deadlocks (writes).
+
+    Closing waits for the aiosqlite worker queue to drain before the
+    worker thread stops. The close is shielded so a cancellation racing
+    the exit still leaves the connection closed: abandoning an
+    undrained close would hang the process on that non-daemon thread at
+    interpreter shutdown. A checkpoint save that cancellation left in
+    flight is allowed to land - the journal's replay triage keeps that
+    safe.
     """
-
-    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        """Fetch one checkpoint tuple from a worker thread."""
-        return await asyncio.to_thread(self.get_tuple, config)
-
-    async def aput(
-        self,
-        config: RunnableConfig,
-        checkpoint: Checkpoint,
-        metadata: CheckpointMetadata,
-        new_versions: ChannelVersions,
-    ) -> RunnableConfig:
-        """Store one checkpoint from a worker thread."""
-        return await asyncio.to_thread(
-            self.put, config, checkpoint, metadata, new_versions
-        )
-
-    async def aput_writes(
-        self,
-        config: RunnableConfig,
-        writes: Sequence[tuple[str, Any]],
-        task_id: str,
-        task_path: str = "",
-    ) -> None:
-        """Store one batch of pending writes from a worker thread."""
-        return await asyncio.to_thread(
-            self.put_writes, config, writes, task_id, task_path
-        )
-
-    def close(self) -> None:
-        """Close the connection once no save is in flight.
-
-        The lock is held by every saver operation for its whole
-        transaction, so acquiring it here waits out a checkpoint save
-        that cancellation abandoned in a worker thread instead of
-        pulling the connection out from under it.
-        """
-        with self.lock:
-            self.conn.close()
+    conn = await aiosqlite.connect(str(db_path), timeout=_CONNECT_TIMEOUT_S)
+    saver = AsyncSqliteSaver(conn)
+    try:
+        yield saver
+    finally:
+        closer = asyncio.ensure_future(saver.conn.close())
+        cancelled = False
+        try:
+            await asyncio.shield(closer)
+        except asyncio.CancelledError:
+            cancelled = True
+            with suppress(asyncio.CancelledError):
+                await closer
+        if cancelled:
+            # the connection is closed; the cancellation itself goes on
+            raise asyncio.CancelledError() from None
 
 
 class SqliteIntentLedger:

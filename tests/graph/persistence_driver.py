@@ -25,17 +25,18 @@ import argparse
 import asyncio
 import json
 import os
-import sqlite3
 import sys
 from pathlib import Path
 
+import aiosqlite
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
 from alkaid.agent.graph import build_agent
 from alkaid.permissions.policy import PermissionPolicy
-from alkaid.runtime.storage import BridgeSqliteSaver, SqliteIntentLedger
+from alkaid.runtime.storage import SqliteIntentLedger
 
 
 class FakeBound(FakeMessagesListChatModel):
@@ -90,8 +91,8 @@ class CrashLedger(SqliteIntentLedger):
             self._die()
 
 
-def _build(db: str, workspace: str, ledger: SqliteIntentLedger, ask: bool, model):
-    saver = BridgeSqliteSaver(sqlite3.connect(db, timeout=10, check_same_thread=False))
+async def _build(db: str, workspace: str, ledger: SqliteIntentLedger, ask: bool, model):
+    saver = AsyncSqliteSaver(await aiosqlite.connect(db, timeout=10))
     mode = "default" if ask else "yolo"
     graph = build_agent(
         model,
@@ -104,9 +105,9 @@ def _build(db: str, workspace: str, ledger: SqliteIntentLedger, ask: bool, model
     return graph, saver
 
 
-def _write_outcome(graph, config: dict, workspace: str) -> None:
+async def _write_outcome(graph, config: dict, workspace: str) -> None:
     """Dump the final message list for the spawning test to assert on."""
-    snap = graph.get_state(config)
+    snap = await graph.aget_state(config)
     dumped: list[dict] = []
     for msg in snap.values.get("messages", []):
         entry: dict = {"type": type(msg).__name__}
@@ -165,9 +166,9 @@ async def _phase_crash(args: argparse.Namespace) -> None:
             _call("call_c", name="run_command", command="Add-Content -Path out.txt -Value effect")
         ]
     model = FakeBound(responses=[AIMessage("", tool_calls=calls)])
-    graph, saver = _build(args.db, args.workspace, ledger, ask=False, model=model)
+    graph, saver = await _build(args.db, args.workspace, ledger, ask=False, model=model)
     await _run_stream(graph, {"messages": [HumanMessage(content="go")]}, config)
-    saver.close()
+    await saver.conn.close()
     print("CRASH_MISSED=1")  # reachable only when the injection did not fire
 
 
@@ -189,16 +190,16 @@ async def _phase_ask(args: argparse.Namespace) -> None:
             )
         ]
     )
-    graph, saver = _build(args.db, args.workspace, ledger, ask=True, model=model)
+    graph, saver = await _build(args.db, args.workspace, ledger, ask=True, model=model)
     payloads = await _run_stream(
         graph, {"messages": [HumanMessage(content="please write")]}, config
     )
-    snap = graph.get_state(config)
+    snap = await graph.aget_state(config)
     ids = [intr.id for task in snap.tasks for intr in task.interrupts]
     calls = [c["tool_call_id"] for p in payloads for c in p.get("calls", [])]
     print(f"INTERRUPT_ID={ids[0] if ids else ''}")
     print(f"PENDING_CALLS={','.join(calls)}")
-    saver.close()
+    await saver.conn.close()
 
 
 async def _phase_resume(args: argparse.Namespace) -> None:
@@ -208,8 +209,8 @@ async def _phase_resume(args: argparse.Namespace) -> None:
     else:
         ledger = SqliteIntentLedger(args.db)
     model = FakeBound(responses=[AIMessage("resumed and finished")])
-    graph, saver = _build(args.db, args.workspace, ledger, ask=True, model=model)
-    snap = graph.get_state(config)
+    graph, saver = await _build(args.db, args.workspace, ledger, ask=True, model=model)
+    snap = await graph.aget_state(config)
     ids = [intr.id for task in snap.tasks for intr in task.interrupts]
     print(f"INTERRUPT_ID={ids[0] if ids else ''}")
     asked = [
@@ -223,8 +224,8 @@ async def _phase_resume(args: argparse.Namespace) -> None:
         for call_id in asked
     ]
     await _run_stream(graph, Command(resume={"decisions": decisions}), config)
-    _write_outcome(graph, config, args.workspace)
-    saver.close()
+    await _write_outcome(graph, config, args.workspace)
+    await saver.conn.close()
 
 
 async def _phase_replay(args: argparse.Namespace) -> None:
@@ -233,10 +234,10 @@ async def _phase_replay(args: argparse.Namespace) -> None:
     config = {"recursion_limit": 40, "configurable": {"thread_id": args.thread}}
     ledger = SqliteIntentLedger(args.db)
     model = FakeBound(responses=[AIMessage("resumed and finished")])
-    graph, saver = _build(args.db, args.workspace, ledger, ask=False, model=model)
+    graph, saver = await _build(args.db, args.workspace, ledger, ask=False, model=model)
     await _run_stream(graph, None, config)
-    _write_outcome(graph, config, args.workspace)
-    saver.close()
+    await _write_outcome(graph, config, args.workspace)
+    await saver.conn.close()
 
 
 def main() -> None:

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -27,9 +26,9 @@ from alkaid.agent.graph import build_agent
 from alkaid.agent.run_once import run_task
 from alkaid.permissions.policy import PermissionPolicy
 from alkaid.runtime.storage import (
-    BridgeSqliteSaver,
     SqliteIntentLedger,
     ThreadRegistry,
+    open_checkpointer,
 )
 from fakes import FakeToolCallingModel
 
@@ -305,8 +304,7 @@ async def test_a_finished_thread_replayed_with_no_input_is_a_noop(tmp_path: Path
         thread_id=thread,
         db_path=str(db),
     )
-    saver = BridgeSqliteSaver(sqlite3.connect(str(db), check_same_thread=False))
-    try:
+    async with open_checkpointer(db) as saver:
         graph = build_agent(
             FakeToolCallingModel(responses=[AIMessage("never reached")]),
             ws,
@@ -318,11 +316,9 @@ async def test_a_finished_thread_replayed_with_no_input_is_a_noop(tmp_path: Path
         async for chunk in graph.astream(None, config, stream_mode="updates"):
             chunks.append(chunk)
         assert chunks == []
-        snapshot = graph.get_state(config)
+        snapshot = await graph.aget_state(config)
         assert snapshot.next == ()
         assert len(snapshot.values["messages"]) == len(first["messages"])
-    finally:
-        saver.close()
 
 
 async def test_unanswered_pending_approval_is_refused_not_run(
@@ -338,7 +334,7 @@ async def test_unanswered_pending_approval_is_refused_not_run(
     seeded = _spawn("ask", db, ws, thread)
     assert seeded.returncode == 0, seeded.stderr[-800:]
 
-    with caplog.at_level(logging.INFO, logger="alkaid.run_once"):
+    with caplog.at_level(logging.INFO, logger="alkaid.runner"):
         outcome = await run_task(
             "try again without an approver",
             workspace=str(ws),

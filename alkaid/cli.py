@@ -9,6 +9,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from alkaid import __version__
 from alkaid.config import get_settings
+from alkaid.agent.events import EventStore
 from alkaid.runtime.storage import SqliteIntentLedger, ThreadRegistry
 
 app = typer.Typer(
@@ -80,9 +81,17 @@ def threads_remove(
     finally:
         ledger.close()
     # The checkpointer's own tables (checkpoints, writes) go next; its
-    # sync surface suffices here, no event-loop bridge involved.
+    # sync surface suffices here, no event-loop bridge involved. The run
+    # records and events follow, then the registry row goes last: the
+    # stores share no transaction, so an interrupted removal leaves the
+    # row in place and the command can simply be run again.
     with SqliteSaver.from_conn_string(path) as saver:
         saver.delete_thread(thread_id)
+    store = EventStore(path)
+    try:
+        store.remove_thread(thread_id)
+    finally:
+        store.close()
     registry = ThreadRegistry(path)
     try:
         registry.remove(thread_id)

@@ -145,14 +145,12 @@ async def test_todos_and_counter_survive_a_saver_rebuild(workspace: Path):
     """The new channels persist through a real SQLite saver: a graph
     rebuilt from the same database sees the todos, the round counter,
     and a compacted, still-valid history."""
-    import sqlite3
-
+    import aiosqlite
     from langchain_core.messages import HumanMessage
-    from alkaid.runtime.storage import BridgeSqliteSaver
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
     db = workspace.parent / "m6_rebuild.db"
-    conn = sqlite3.connect(str(db), check_same_thread=False)
-    saver = BridgeSqliteSaver(conn)
+    saver = AsyncSqliteSaver(await aiosqlite.connect(str(db), timeout=10))
     config = _config()
 
     def build(responses):
@@ -179,7 +177,7 @@ async def test_todos_and_counter_survive_a_saver_rebuild(workspace: Path):
     assert first["todos"] == seeded
 
     # A fresh graph over the same thread restores every channel.
-    snapshot = build([]).get_state(config)
+    snapshot = await build([]).aget_state(config)
     assert snapshot.values["todos"] == seeded
     assert snapshot.values["tool_rounds"] == 2
     assert pairing_violations(snapshot.values["messages"]) == []
@@ -190,7 +188,7 @@ async def test_todos_and_counter_survive_a_saver_rebuild(workspace: Path):
     )
     assert second["todos"] == seeded
     assert pairing_violations(second["messages"]) == []
-    saver.close()
+    await saver.conn.close()
 
 
 async def test_graph_compaction_preserves_pairs_todos_and_task(workspace: Path):
