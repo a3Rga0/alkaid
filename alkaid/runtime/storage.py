@@ -29,6 +29,7 @@ from typing import Any
 
 import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.store.sqlite import AsyncSqliteStore
 
 from alkaid.runtime.ledger import ClaimOutcome, LedgerRecord
 
@@ -121,6 +122,192 @@ async def open_checkpointer(db_path: str | Path) -> AsyncIterator[AsyncSqliteSav
         if cancelled:
             # the connection is closed; the cancellation itself goes on
             raise asyncio.CancelledError() from None
+
+
+@asynccontextmanager
+async def open_store(db_path: str | Path) -> AsyncIterator[AsyncSqliteStore]:
+    """Yield the async memory store on one database file, then close it.
+
+    Same lifecycle discipline as :func:`open_checkpointer`: the shared
+    busy-wait ceiling, construction inside the driving event loop (the
+    store's sync surface refuses calls from that loop's thread), and a
+    shielded drain on close. ``setup()`` runs the store's own migrations
+    (its ``store``/``store_migrations`` tables) before first use. No index
+    configuration is passed, so the sqlite-vec extension is never loaded:
+    memory search is namespace-prefix plus filtering, which needs no
+    vector index.
+    """
+    conn = await aiosqlite.connect(
+        str(db_path), timeout=_CONNECT_TIMEOUT_S, isolation_level=None
+    )
+    store = AsyncSqliteStore(conn)
+    try:
+        await store.setup()
+        yield store
+    finally:
+        closer = asyncio.ensure_future(conn.close())
+        cancelled = False
+        try:
+            await asyncio.shield(closer)
+        except asyncio.CancelledError:
+            cancelled = True
+            with suppress(asyncio.CancelledError):
+                await closer
+        if cancelled:
+            raise asyncio.CancelledError() from None
+
+
+_APP_SETTINGS_DDL = """
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+
+
+class AppSettingsStore:
+    """Persistent key-value application settings on the shared database.
+
+    Holds the runtime-adjustable defaults (model identity, default
+    permission mode, default workspace) that must survive restarts and be
+    readable per request. Values are stored as JSON text; callers keep the
+    keys they write within a small documented whitelist.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._conn = _connect(db_path)
+        self._conn.execute(_APP_SETTINGS_DDL)
+        self._conn.commit()
+
+    def get_all(self) -> dict[str, Any]:
+        """Every stored setting, JSON-decoded; an empty dict when none."""
+        rows = self._conn.execute("SELECT key, value FROM app_settings").fetchall()
+        settings: dict[str, Any] = {}
+        for key, value in rows:
+            try:
+                settings[str(key)] = json.loads(value)
+            except ValueError:
+                continue
+        return settings
+
+    def set_many(self, values: dict[str, Any]) -> None:
+        """Upsert every given setting in one transaction."""
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+            [(key, json.dumps(value, ensure_ascii=False)) for key, value in values.items()],
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        """Close the underlying connection."""
+        self._conn.close()
+
+
+_MODEL_PROFILES_DDL = """
+CREATE TABLE IF NOT EXISTS model_profiles (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  model TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key TEXT,
+  extra_body_json TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+"""
+
+
+class ModelProfileStore:
+    """Named model configurations: provider endpoint plus model identity.
+
+    One row is one switchable configuration (label for humans, model and
+    base_url for the client, an optional api_key so several providers can
+    coexist, optional extra body JSON for provider-specific switches).
+    The active choice lives in :class:`AppSettingsStore`, not here: a
+    profile is data, the selection is state.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        self._conn = _connect(db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute(_MODEL_PROFILES_DDL)
+        self._conn.commit()
+
+    @staticmethod
+    def _row_to_profile(row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "label": row["label"],
+            "model": row["model"],
+            "base_url": row["base_url"],
+            "api_key_set": bool(row["api_key"]),
+            "extra_body": json.loads(row["extra_body_json"]) if row["extra_body_json"] else None,
+        }
+
+    def list(self) -> list[dict]:
+        """Every profile, oldest first; credentials masked to presence."""
+        rows = self._conn.execute(
+            "SELECT * FROM model_profiles ORDER BY created_at, id"
+        ).fetchall()
+        return [self._row_to_profile(row) for row in rows]
+
+    def get(self, profile_id: str) -> dict | None:
+        """One masked profile by id, or None."""
+        row = self._conn.execute(
+            "SELECT * FROM model_profiles WHERE id=?", (profile_id,)
+        ).fetchone()
+        return self._row_to_profile(row) if row is not None else None
+
+    def credentials(self, profile_id: str) -> dict | None:
+        """The unmasked profile (for building a client), or None."""
+        row = self._conn.execute(
+            "SELECT * FROM model_profiles WHERE id=?", (profile_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        profile = dict(row)
+        profile["extra_body"] = json.loads(profile.pop("extra_body_json") or "null")
+        return profile
+
+    def upsert(
+        self,
+        profile_id: str,
+        *,
+        label: str,
+        model: str,
+        base_url: str,
+        api_key: str | None,
+        extra_body: dict | None,
+    ) -> dict:
+        """Insert or replace one profile; returns the masked row."""
+        now = time.time()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO model_profiles "
+            "(id, label, model, base_url, api_key, extra_body_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, "
+            "COALESCE((SELECT created_at FROM model_profiles WHERE id=?), ?), ?)",
+            (
+                profile_id, label, model, base_url, api_key,
+                json.dumps(extra_body, ensure_ascii=False) if extra_body else None,
+                profile_id, now, now,
+            ),
+        )
+        self._conn.commit()
+        masked = self.get(profile_id)
+        assert masked is not None
+        return masked
+
+    def remove(self, profile_id: str) -> bool:
+        """Delete one profile; True when a row went away."""
+        cursor = self._conn.execute(
+            "DELETE FROM model_profiles WHERE id=?", (profile_id,)
+        )
+        self._conn.commit()
+        return cursor.rowcount > 0
+
+    def close(self) -> None:
+        """Close the underlying connection."""
+        self._conn.close()
 
 
 class SqliteIntentLedger:

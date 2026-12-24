@@ -100,6 +100,17 @@ def threads_remove(
     typer.echo(f"removed thread {thread_id}")
 
 
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Interface to bind."),
+    port: int = typer.Option(8000, "--port", help="TCP port to listen on."),
+) -> None:
+    """Serve the API; the built frontend rides along when it exists."""
+    from alkaid.server.app import run_server
+
+    run_server(host=host, port=port)
+
+
 @app.callback(invoke_without_command=True)
 def _root(
     version: bool = typer.Option(False, "--version", help="Print version and exit."),

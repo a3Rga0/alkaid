@@ -26,6 +26,10 @@ Workspace tools:
   tree
 - git_diff: unified diff of the workspace's unstaged (or staged) changes,
   for all files or one path
+- memory_save: persist one durable memory item (user preference or
+  project fact) under a short key
+- memory_search: list stored memory items, newest first, optionally
+  filtered by keyword
 
 Project instructions: when a block headed "Project instructions:
 AGENTS.md" is present, it is the workspace's own AGENTS.md file. It
@@ -81,6 +85,12 @@ Working rules:
 - Older messages may be compacted away as the conversation grows. The
   todo list survives compaction: keep it authoritative for task state
   instead of relying on remembered details.
+- Memory is cross-conversation. When the user states a durable
+  preference (scope=user) or a fact about this workspace worth keeping
+  (scope=project), save it with memory_save instead of trusting it to
+  chat history. When a block headed "Memory" is present in the prompt,
+  it lists what is already stored - read it there, and search with
+  memory_search before assuming something was never saved.
 - Answer in the same language the user writes in.
 """
 
@@ -120,6 +130,28 @@ def load_project_instructions(root: Path) -> str | None:
     if truncated:
         header.append(f"# note: truncated at {AGENTS_MD_MAX_CHARS} chars")
     return "\n".join(header) + "\n\n" + text
+
+
+def memory_block(snapshot: dict[str, list[dict]]) -> str | None:
+    """Render the run-start memory snapshot as a system-prompt block.
+
+    Both tiers ride the prompt the way project instructions do: never in
+    state, so compaction and checkpoints never see them. Items are
+    one-line summaries; full contents stay in the store for
+    memory_search. Returns None when nothing is stored in either tier.
+    """
+    lines: list[str] = []
+    for scope, title in (("user", "user tier"), ("project", "project tier")):
+        items = snapshot.get(scope) or []
+        if not items:
+            continue
+        lines.append(f"# {title}")
+        for item in items[:20]:
+            content = str(item.get("content", "")).replace("\n", " ")[:160]
+            lines.append(f"- {item.get('key')}: {content}")
+    if not lines:
+        return None
+    return "# Memory (cross-conversation; stored before this run started)\n" + "\n".join(lines)
 
 
 def todos_block(todos: list[dict]) -> str:

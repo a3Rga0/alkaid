@@ -60,10 +60,11 @@ READ_TOOL_NAMES = frozenset(
 """Tools that only observe the workspace - filesystem reads and read-only
 git views over fixed argv: always allowed in every mode."""
 
-STATE_TOOL_NAMES = frozenset({"todo_write"})
-"""Tools that mutate only agent-internal state (never the workspace).
-Their durability comes from the graph checkpoint, not the intent
-journal; always allowed in every mode."""
+STATE_TOOL_NAMES = frozenset({"todo_write", "memory_save", "memory_search"})
+"""Tools that mutate only agent-internal state (never the workspace):
+the task list and the cross-thread memory store. Their durability comes
+from the graph checkpoint or the store itself, not the intent journal;
+always allowed in every mode."""
 
 WRITE_TOOL_NAMES = frozenset({"write_file", "replace_in_file", "multi_edit"})
 """Tools that modify workspace files: ask by default, allowed under

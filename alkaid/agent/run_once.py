@@ -32,7 +32,7 @@ from alkaid.agent.runner import RunRunner, WorkspaceMismatchError
 from alkaid.agent.trace import content_text
 from alkaid.config import get_settings
 from alkaid.permissions.policy import PermissionMode, PermissionPolicy
-from alkaid.runlog import setup_logging
+from alkaid.runlog import prune_log_dir, setup_logging
 
 __all__ = [
     "WorkspaceMismatchError",
@@ -213,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
     logfile = stamp_path / f"run_once-{stamp}.jsonl"
     setup_logging(logfile)
+    prune_log_dir(stamp_path)
     # Third-party libraries emit INFO chatter (httpx request lines, client
     # notices) that has no place between this run's structured events.
     for noisy in ("httpx", "httpx2", "httpcore", "openai", "langchain", "langchain_openai"):

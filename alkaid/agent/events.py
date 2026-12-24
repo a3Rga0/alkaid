@@ -253,11 +253,59 @@ class EventStore:
         self.conn.commit()
         return event
 
+    def reap_orphaned_runs(self) -> int:
+        """Mark non-terminal run rows cancelled (startup orphan sweep).
+
+        A server restart leaves every in-flight run's row stuck at
+        running or awaiting_approval forever, because the waiters and
+        tasks that would finish them lived only in the dead process.
+        Startup is the one moment no run can be genuinely live, so the
+        sweep is safe; the affected threads keep their checkpoints and
+        recover through the documented new-message replay path.
+        """
+        cursor = self.conn.execute(
+            "UPDATE runs SET status=?, ended_at=COALESCE(ended_at, ?) "
+            "WHERE status IN (?, ?)",
+            (RUN_STATUS_CANCELLED, time.time(), RUN_STATUS_RUNNING, RUN_STATUS_AWAITING_APPROVAL),
+        )
+        self.conn.commit()
+        return cursor.rowcount
+
     def remove_thread(self, thread_id: str) -> None:
         """Drop every run and event row of one thread (session removal)."""
         self.conn.execute("DELETE FROM run_events WHERE thread_id=?", (thread_id,))
         self.conn.execute("DELETE FROM runs WHERE thread_id=?", (thread_id,))
         self.conn.commit()
+
+    def usage_totals(self) -> dict:
+        """Token usage aggregated over every completed run.
+
+        Scans the persisted ``run.completed`` payloads; each payload's
+        usage already sums only its own run's model turns. Local
+        single-user scale makes the payload scan acceptable without a
+        summary table. Ordered by insertion (rowid), not ``seq``: seq is
+        thread-scoped and not comparable across threads.
+        """
+        rows = self.conn.execute(
+            "SELECT payload FROM run_events WHERE type='run.completed' ORDER BY rowid"
+        ).fetchall()
+        totals = {"completed_runs": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        recent: list[dict] = []
+        for row in rows:
+            totals["completed_runs"] += 1
+            try:
+                payload = json.loads(row["payload"])
+            except (ValueError, TypeError):
+                continue
+            usage = payload.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            for key in ("input_tokens", "output_tokens", "total_tokens"):
+                value = usage.get(key)
+                if isinstance(value, (int, float)):
+                    totals[key] += value
+            recent.append({"run_id": payload.get("run_id"), "usage": usage})
+        return {"totals": totals, "recent_runs": recent[-20:]}
 
     def events_for_run(self, run_id: str, after: int = 0) -> list[dict]:
         """One run's persisted events past a cursor, in sequence order."""

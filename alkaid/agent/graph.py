@@ -60,7 +60,9 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import interrupt
+from langgraph.store.base import BaseStore
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import RetryPolicy, TimeoutPolicy, interrupt
 from pydantic import ValidationError
 
 from alkaid.agent.context import (
@@ -70,6 +72,8 @@ from alkaid.agent.context import (
     repeat_error_message,
     repeat_error_streak,
 )
+from alkaid.agent.memory import make_memory_tools
+from alkaid.agent.model import is_transient_model_error
 from alkaid.agent.prompts import SYSTEM_PROMPT, load_project_instructions, todos_block
 from alkaid.agent.state import AgentState
 from alkaid.agent.todo import TODO_TOOL_NAME, make_todo_write_tool
@@ -104,6 +108,11 @@ EXECUTION_UNCERTAIN_MESSAGE = (
 )
 """Wording of the structured refusal returned for a call whose journal
 record says the effect started but no outcome was ever recorded."""
+
+EXECUTOR_RUN_TIMEOUT_S = 600.0
+"""Wall-clock ceiling for one executor attempt (a batch of tool calls).
+Long shell commands negotiate their own tighter budget inside this
+ceiling; the value only stops a node whose tools never return."""
 
 APPROVAL_RESPONSE_SCHEMA = {
     "type": "object",
@@ -158,10 +167,13 @@ def build_agent(
     policy: PermissionPolicy | None = None,
     ledger: LedgerProtocol | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
+    store: BaseStore | None = None,
+    memory_block: str | None = None,
     ask_interrupts: bool = False,
     context_threshold_tokens: int = 20_000,
     context_target_tokens: int = 16_000,
     max_tool_rounds: int = 24,
+    executor_run_timeout_s: float = EXECUTOR_RUN_TIMEOUT_S,
 ) -> CompiledStateGraph:
     """Compile the four-node agent graph (model, permission, executor,
     manage_context).
@@ -211,6 +223,12 @@ def build_agent(
         *make_git_tools(workspace_path),
         make_todo_write_tool(),
     ]
+    # Memory is always available; without a durable store it lives in an
+    # in-memory one for the process's lifetime - the same deal an
+    # in-memory checkpointer gives sessions. The snapshot loaded at run
+    # start rides the prompt via memory_block below.
+    memory_store = store if store is not None else InMemoryStore()
+    tools.extend(make_memory_tools(memory_store, str(workspace_path)))
     tools_by_name = {tool.name: tool for tool in tools}
     effective_policy = policy if policy is not None else PermissionPolicy()
     effective_ledger: LedgerProtocol = ledger if ledger is not None else IntentLedger()
@@ -224,15 +242,23 @@ def build_agent(
         present=agents_md_block is not None,
         chars=len(agents_md_block) if agents_md_block else 0,
     )
+    ev(
+        log,
+        "context.memory",
+        present=memory_block is not None,
+        chars=len(memory_block) if memory_block else 0,
+    )
 
     async def call_model(state: AgentState, config: RunnableConfig) -> dict:
         """One model turn: prepend the prompts and return the response."""
         # The system prompt is prepended on every model turn instead of
         # living in state, so it can never be trimmed or duplicated later;
-        # project instructions and the live task list follow the same
-        # discipline, keeping the fixed order system prompt -> AGENTS.md ->
-        # task list -> history.
+        # the memory snapshot, project instructions, and the live task
+        # list follow the same discipline, keeping the fixed order system
+        # prompt -> memory -> AGENTS.md -> task list -> history.
         prompt = [SystemMessage(content=SYSTEM_PROMPT)]
+        if memory_block is not None:
+            prompt.append(SystemMessage(content=memory_block))
         if agents_md_block is not None:
             prompt.append(SystemMessage(content=agents_md_block))
         if state.get("todos"):
@@ -584,6 +610,8 @@ def build_agent(
         # must count toward the budget it competes with. Bound tool
         # schemas are a small constant the threshold's headroom absorbs.
         fixed_prompt_messages: list = [SystemMessage(content=SYSTEM_PROMPT)]
+        if memory_block is not None:
+            fixed_prompt_messages.append(SystemMessage(content=memory_block))
         if agents_md_block is not None:
             fixed_prompt_messages.append(SystemMessage(content=agents_md_block))
         history_for_estimate = [*fixed_prompt_messages, *state["messages"]]
@@ -612,9 +640,28 @@ def build_agent(
 
     bound_model = model.bind_tools(tools)
     builder = StateGraph(AgentState)
-    builder.add_node("model", call_model)
+    # The model node retries only transient provider failures (rate
+    # limits, connection trouble, provider 5xx) on top of the client
+    # library's own connection-level retries; everything else - auth
+    # errors, bad requests - fails the run instead of burning identical
+    # retries. The executor gets a wall-clock ceiling per attempt; the
+    # thread-pool segments inside it cannot be interrupted, mirroring the
+    # documented cancellation semantics, but the node itself always
+    # returns on time.
+    builder.add_node(
+        "model",
+        call_model,
+        retry_policy=RetryPolicy(
+            retry_on=is_transient_model_error,
+            max_attempts=2,
+        ),
+    )
     builder.add_node("permission", permission_node)
-    builder.add_node("executor", executor_node)
+    builder.add_node(
+        "executor",
+        executor_node,
+        timeout=TimeoutPolicy(run_timeout=executor_run_timeout_s),
+    )
     builder.add_node("manage_context", manage_context)
     builder.add_edge(START, "model")
     builder.add_conditional_edges("model", route_after_model, ["permission", END])
@@ -624,4 +671,7 @@ def build_agent(
     # a single user message with nothing to count, compact, or nudge.
     builder.add_edge("executor", "manage_context")
     builder.add_conditional_edges("manage_context", route_after_manage, ["model", END])
-    return builder.compile(checkpointer=checkpointer if checkpointer is not None else InMemorySaver())
+    return builder.compile(
+        checkpointer=checkpointer if checkpointer is not None else InMemorySaver(),
+        store=memory_store,
+    )

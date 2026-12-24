@@ -76,6 +76,100 @@ async def test_health_threads_create_and_list(api):
         await manager.__aexit__(None, None, None)
 
 
+async def test_blank_project_creates_folder_and_registers_its_first_thread(api, tmp_path: Path):
+    app, holder = api
+    manager, client = await _client(app)
+    try:
+        made = await client.post(
+            "/api/projects",
+            json={"name": "new-project", "parent_path": str(tmp_path)},
+        )
+        assert made.status_code == 201
+        workspace = Path(made.json()["workspace"])
+        assert workspace == tmp_path / "new-project"
+        assert workspace.is_dir()
+
+        thread = await client.post(
+            "/api/threads",
+            json={"workspace": str(workspace), "title": "新会话"},
+        )
+        assert thread.status_code == 201
+        assert thread.json()["workspace"] == str(workspace)
+
+        duplicate = await client.post(
+            "/api/projects",
+            json={"name": "new-project", "parent_path": str(tmp_path)},
+        )
+        assert duplicate.status_code == 409
+
+        bad_name = await client.post(
+            "/api/projects",
+            json={"name": "../escape", "parent_path": str(tmp_path)},
+        )
+        assert bad_name.status_code == 422
+
+        missing_parent = await client.post(
+            "/api/projects",
+            json={"name": "other", "parent_path": str(tmp_path / "missing")},
+        )
+        assert missing_parent.status_code == 400
+
+        missing_workspace = await client.post(
+            "/api/threads",
+            json={"workspace": str(tmp_path / "missing")},
+        )
+        assert missing_workspace.status_code == 400
+    finally:
+        await client.aclose()
+        await manager.__aexit__(None, None, None)
+
+
+async def test_native_folder_picker_returns_selection_or_cancellation(api, monkeypatch):
+    app, holder = api
+    manager, client = await _client(app)
+    try:
+        monkeypatch.setattr("alkaid.server.app.pick_native_folder", lambda initial: initial)
+        selected = await client.post(
+            "/api/system/pick-folder", json={"initial_path": "E:/selected"}
+        )
+        assert selected.status_code == 200
+        assert selected.json() == {"workspace": "E:/selected"}
+
+        monkeypatch.setattr("alkaid.server.app.pick_native_folder", lambda initial: None)
+        cancelled = await client.post("/api/system/pick-folder", json={})
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"workspace": None}
+    finally:
+        await client.aclose()
+        await manager.__aexit__(None, None, None)
+
+
+async def test_delete_project_removes_threads_but_preserves_files(api, tmp_path: Path):
+    app, holder = api
+    own = tmp_path / "project-to-remove"
+    own.mkdir()
+    marker = own / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    manager, client = await _client(app)
+    try:
+        for title in ("one", "two"):
+            made = await client.post(
+                "/api/threads", json={"workspace": str(own), "title": title}
+            )
+            assert made.status_code == 201
+
+        removed = await client.delete("/api/projects", params={"workspace": str(own)})
+        assert removed.status_code == 200
+        assert removed.json()["removed"] == 2
+        assert marker.read_text(encoding="utf-8") == "keep"
+        listed = (await client.get("/api/threads")).json()["threads"]
+        assert all(thread["workspace"] != str(own) for thread in listed)
+        assert (await client.delete("/api/projects", params={"workspace": str(own)})).status_code == 404
+    finally:
+        await client.aclose()
+        await manager.__aexit__(None, None, None)
+
+
 async def test_run_lifecycle_with_events_and_concurrency_guard(api):
     app, holder = api
     holder["model"] = StreamingFakeModel(

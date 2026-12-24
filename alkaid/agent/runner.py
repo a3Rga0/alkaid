@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from contextlib import AsyncExitStack, suppress
 from collections.abc import Callable
@@ -53,7 +54,9 @@ from alkaid.agent.events import (
     jsonable,
 )
 from alkaid.agent.graph import RECURSION_LIMIT, build_agent
+from alkaid.agent.memory import load_memory_snapshot
 from alkaid.agent.model import build_chat_model
+from alkaid.agent.prompts import memory_block
 from alkaid.agent.todo import TODO_TOOL_NAME
 from alkaid.agent.trace import content_text, trace_lines
 from alkaid.config import get_settings
@@ -63,6 +66,7 @@ from alkaid.runtime.storage import (
     SqliteIntentLedger,
     ThreadRegistry,
     open_checkpointer,
+    open_store,
 )
 from alkaid.tools.file_edit import FILE_EDIT_TOOL_NAMES
 
@@ -70,6 +74,37 @@ log = logging.getLogger("alkaid.runner")
 
 ApprovalPrompt = Callable[[list[dict]], list[dict]]
 """Answers one interrupted approval batch with one decision per call."""
+
+_TERMINAL_RUN_STATUSES = frozenset(
+    {RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_CANCELLED, RUN_STATUS_REFUSED}
+)
+"""Row statuses after which cancel bookkeeping must not rewrite history."""
+
+
+def _merge_usage(total: dict | None, meta: dict) -> dict:
+    """Fold one model turn's ``usage_metadata`` into a run-scoped total.
+
+    Run-scoped by construction: the accumulator only ever sees chunks the
+    current run's stream produced, so earlier runs in the same thread can
+    never leak in. Nested detail dicts are copied before mutation, so the
+    source message's metadata stays untouched.
+    """
+    if total is None:
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in meta.items()}
+    for key, value in meta.items():
+        if isinstance(value, (int, float)) and isinstance(total.get(key), (int, float)):
+            total[key] += value
+        elif isinstance(value, dict):
+            bucket = total.get(key)
+            if not isinstance(bucket, dict):
+                bucket = {}
+                total[key] = bucket
+            for sub, amount in value.items():
+                if isinstance(amount, (int, float)):
+                    bucket[sub] = bucket.get(sub, 0) + amount
+        elif key not in total:
+            total[key] = value
+    return total
 
 
 class WorkspaceMismatchError(ValueError):
@@ -113,6 +148,7 @@ class RunRunner:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self._approval_events: dict[str, asyncio.Event] = {}
         self._approval_decisions: dict[str, list[dict]] = {}
+        self._usage_totals: dict[str, dict] = {}
 
     async def aclose(self) -> None:
         """Cancel every live run and close the store.
@@ -132,7 +168,8 @@ class RunRunner:
             with suppress(BaseException):
                 await task
         for run_id, thread_id in list(self._thread_runs.items()):
-            self._record_cancelled(run_id, thread_id, "runner closed")
+            with suppress(Exception):
+                self._record_cancelled(run_id, thread_id, "runner closed")
         if self._store is not None:
             with suppress(Exception):
                 self._store.close()
@@ -257,41 +294,114 @@ class RunRunner:
             await asyncio.wait([task])
         if task.done() and not task.cancelled():
             _ = task.exception()  # retrieve: cancel reports via the outcome
-        self._record_cancelled(run_id, thread_id, reason)
+        try:
+            # The task has fully ended here, so its teardown released
+            # whatever write lock the drain held; the ladder only covers
+            # stragglers.
+            self._record_cancelled(
+                run_id, thread_id, reason, backoff=(0.5, 1.0, 2.0, 3.0)
+            )
+        except Exception as exc:
+            # The fallback recorder must never fail the cancel itself.
+            # A row that still stays non-terminal is healed by the
+            # startup reap or a fresh run in the thread - better a
+            # healable row than a 500 that leaves the caller thinking
+            # the cancel never happened.
+            ev(
+                log,
+                "run.cancel_record_failed",
+                run_id=run_id,
+                thread_id=thread_id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
         return True
 
-    def _record_cancelled(self, run_id: str, thread_id: str, reason: str) -> None:
-        """Terminal-cancel bookkeeping, idempotent per run.
+    def _record_cancelled(
+        self,
+        run_id: str,
+        thread_id: str,
+        reason: str,
+        *,
+        backoff: tuple[float, ...] = (),
+    ) -> None:
+        """Terminal-cancel bookkeeping: idempotent, row-driven, retried.
 
-        Only runs the driver never recorded get a fallback record: an
-        outcome already written (completed, failed, or cancelled by the
-        driver itself) is authoritative and is never overwritten.
+        The database row is the authority, not in-memory state: either
+        half of the bookkeeping (event or row status) can have failed on
+        a locked database while the other landed, so each piece is
+        checked against the store and only the missing pieces are
+        written. An existing outcome (completed, failed, ...) is never
+        overwritten.
+
+        Retries need care about WHO is waiting: a cancelled task's own
+        handler must not retry (``backoff`` empty) - the write lock it
+        would wait on is held by the checkpointer drain that only
+        releases when this very handler returns and the teardown finally
+        runs. The caller-side fallback runs after the task fully ended,
+        so it gets the full ladder.
         """
-        if self._outcomes.get(run_id) is not None:
-            return
-        recorded = (
-            self._store.events_for_run(run_id) if self._store is not None else []
-        )
-        if not any(e["type"] == RUN_CANCELLED for e in recorded):
-            if thread_id:
-                self._emit(
-                    run_id,
-                    thread_id,
-                    RunCancelled(run_id=run_id, thread_id=thread_id, reason=reason),
+        last_error: Exception | None = None
+        for delay in (0.0, *backoff):
+            if delay:
+                time.sleep(delay)
+            try:
+                recorded = (
+                    self._store.events_for_run(run_id) if self._store is not None else []
                 )
-                self._status(run_id, RUN_STATUS_CANCELLED)
-        self._set_outcome(
-            run_id,
-            {
-                "run_id": run_id,
-                "thread_id": thread_id,
-                "cancelled": True,
-                "messages": [],
-                "trace": [],
-                "duration_s": 0.0,
-                "exception": asyncio.CancelledError(),
-            },
-        )
+                if thread_id and not any(e["type"] == RUN_CANCELLED for e in recorded):
+                    self._emit(
+                        run_id,
+                        thread_id,
+                        RunCancelled(run_id=run_id, thread_id=thread_id, reason=reason),
+                    )
+                row = self.run_row(run_id) if self._store is not None else None
+                row_terminal = row is not None and row["status"] in _TERMINAL_RUN_STATUSES
+                if not row_terminal:
+                    self._status(run_id, RUN_STATUS_CANCELLED)
+                break
+            except sqlite3.OperationalError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        if self._outcomes.get(run_id) is None:
+            self._set_outcome(
+                run_id,
+                {
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "cancelled": True,
+                    "messages": [],
+                    "trace": [],
+                    "duration_s": 0.0,
+                    "exception": asyncio.CancelledError(),
+                },
+            )
+
+    def is_active(self, run_id: str) -> bool:
+        """Whether this process's executor currently drives the run.
+
+        The durable row alone cannot say so: a run orphaned by a server
+        restart keeps its ``running`` status forever because nothing owns
+        it anymore. This is the live-ownership signal clients pair with
+        the row status to tell a long task from a dead one.
+        """
+        return run_id in self._tasks
+
+    def reap_orphans(self) -> int:
+        """Mark every non-terminal run row cancelled; return the count.
+
+        Called at server startup, where by construction no run is being
+        driven: anything still marked running or awaiting approval was
+        orphaned by the previous process. The thread's checkpoints are
+        untouched, so the documented recovery path (send a new message;
+        the pending approval or unfinished work replays) still works.
+        """
+        if self._store is None:
+            return 0
+        reaped = self._store.reap_orphaned_runs()
+        if reaped:
+            ev(log, "run.reaped_orphans", count=reaped)
+        return reaped
 
     # -- events ------------------------------------------------------------
 
@@ -434,10 +544,13 @@ class RunRunner:
                 stack.callback(ledger.close)
                 saver_cm = open_checkpointer(self._db_path)
                 saver = await stack.enter_async_context(saver_cm)
+                store_cm = open_store(self._db_path)
+                memory_store = await stack.enter_async_context(store_cm)
             else:
                 saver = InMemorySaver()  # type: ignore[assignment]
+                memory_store = None
+            workspace_key = str(Path(root).resolve())
             if registry is not None:
-                workspace_key = str(Path(root).resolve())
                 stored_workspace = registry.workspace_for(tid)
                 if stored_workspace is not None and _normcase(stored_workspace) != _normcase(
                     workspace_key
@@ -452,12 +565,20 @@ class RunRunner:
                     title=task.strip()[:80] or "(untitled task)",
                     workspace=workspace_key,
                 )
+            memory_text: str | None = None
+            if memory_store is not None:
+                # Cross-thread memory rides the prompt like project
+                # instructions: read once per run, before the graph exists.
+                snapshot = await load_memory_snapshot(memory_store, workspace_key)
+                memory_text = memory_block(snapshot)
             graph = build_agent(
                 chat_model,
                 root,
                 policy=effective_policy,
                 ledger=ledger,
                 checkpointer=saver,
+                store=memory_store,
+                memory_block=memory_text,
                 ask_interrupts=approval_prompt is not None or approval_wait,
             )
 
@@ -545,18 +666,19 @@ class RunRunner:
             })
             raise
         except asyncio.CancelledError:
-            duration = round(time.perf_counter() - started, 3)
-            self._emit(
-                run_id,
-                tid,
-                RunCancelled(run_id=run_id, thread_id=tid, reason="cancelled"),
-            )
-            self._status(run_id, RUN_STATUS_CANCELLED)
-            self._set_outcome(run_id, {
-                "run_id": run_id, "thread_id": tid, "cancelled": True,
-                "messages": [], "trace": trace, "duration_s": duration,
-                "exception": asyncio.CancelledError(),
-            })
+            # One canonical, lock-tolerant bookkeeping path: an inline
+            # emit here used to die on a locked database mid-write,
+            # leaving the row running with half the bookkeeping done.
+            try:
+                self._record_cancelled(run_id, tid, "cancelled")
+            except Exception as exc:
+                ev(
+                    log,
+                    "run.cancel_record_failed",
+                    run_id=run_id,
+                    thread_id=tid,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             raise
         except Exception as e:
             duration = round(time.perf_counter() - started, 3)
@@ -579,12 +701,11 @@ class RunRunner:
             duration = round(time.perf_counter() - started, 3)
             messages = (final_state or {}).get("messages", [])
             final_text = ""
-            usage = None
             for message in reversed(messages):
                 if isinstance(message, AIMessage):
                     final_text = content_text(message.content)
-                    usage = jsonable(getattr(message, "usage_metadata", None))
                     break
+            usage = jsonable(self._usage_totals.pop(run_id, None))
             self._emit(
                 run_id,
                 tid,
@@ -604,6 +725,7 @@ class RunRunner:
             # LIFO: the checkpointer's shielded close drains pending saves
             # before the journal and registry connections shut.
             await stack.aclose()
+            self._usage_totals.pop(run_id, None)
             waiter = self._approval_events.pop(run_id, None)
             if waiter is not None:
                 waiter.set()
@@ -664,6 +786,14 @@ class RunRunner:
             chunk, _meta = data
             if isinstance(chunk, ToolMessage):
                 return  # tool facts are reported from the tools mode
+            usage_meta = getattr(chunk, "usage_metadata", None)
+            if isinstance(usage_meta, dict):
+                # The run-scoped accumulator, not the final state: the
+                # values snapshot carries the whole thread's messages, so
+                # summing it would re-count every earlier run.
+                self._usage_totals[run_id] = _merge_usage(
+                    self._usage_totals.get(run_id), usage_meta
+                )
             self._emit(run_id, tid, _delta_event(chunk, run_id, tid))
         elif ptype == "tools":
             event_name = data.get("event")
