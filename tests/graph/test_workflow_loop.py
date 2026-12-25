@@ -77,7 +77,16 @@ async def test_bound_tools_match_the_documented_toolset_exactly(workspace: Path)
             bound_names.extend(tool.name for tool in tools)
             return self
 
-    build_agent(RecordingBind(responses=[AIMessage("ok")]), workspace)
+    from alkaid.runtime.tasks import TerminalTaskManager
+
+    # The LSP tools register only for workspaces with Python source, so
+    # the gate's workspace carries some: with the prompt documenting
+    # them, a workspace without any would hide binding drift, not test it.
+    (workspace / "main.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+
+    terminals = TerminalTaskManager()
+    build_agent(RecordingBind(responses=[AIMessage("ok")]), workspace, terminals=terminals)
+    await terminals.aclose()
     assert set(bound_names) == documented
 
 

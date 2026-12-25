@@ -1,16 +1,19 @@
 import type React from 'react'
 import { useEffect, useState } from 'react'
 import type { ThreadSummary } from '../types/api'
+import { isIsolatedThread } from '../lib/worktreeUi'
 import {
   ChartIcon,
   CpuIcon,
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
+  LightbulbIcon,
   MoonIcon,
   MoreIcon,
   PlusIcon,
   SettingsIcon,
+  ShieldIcon,
   SparkIcon,
   SunIcon,
   TrashIcon,
@@ -53,10 +56,13 @@ export function ThreadSidebar(props: {
   onOpenModels: () => void
   onOpenSettings: () => void
   onOpenUsage: () => void
+  onOpenPermissions: () => void
+  onOpenMemory: () => void
 }): React.JSX.Element {
   const {
     threads, activeThreadId, online, onSelect, onNew, onCreateProject,
     onPickFolder, onDeleteProject, onDelete, onOpenModels, onOpenSettings, onOpenUsage,
+    onOpenPermissions, onOpenMemory,
   } = props
   const [theme, setTheme] = useState<Theme>(loadTheme)
   const [projectDialog, setProjectDialog] = useState(false)
@@ -260,7 +266,17 @@ export function ThreadSidebar(props: {
                       className={`thread-item ${thread.thread_id === activeThreadId ? 'active' : ''}`}
                       onClick={() => { setThreadMenu(null); onSelect(thread.thread_id) }}
                     >
-                      <div className="thread-title" title={thread.title}>{thread.title}</div>
+                      <div className="thread-title" title={thread.title}>
+                        {thread.title}
+                        {isIsolatedThread(thread) && (
+                          <span
+                            className="thread-isolation-badge"
+                            title={`任务隔离中：新任务在独立 worktree（分支 ${thread.worktree_branch ?? ''}）执行，主工作区不受影响`}
+                          >
+                            隔离
+                          </span>
+                        )}
+                      </div>
                       <div className="thread-actions">
                         <button
                           className="thread-more"
@@ -302,6 +318,8 @@ export function ThreadSidebar(props: {
         <div className="sidebar-nav">
           <button onClick={onOpenModels}><CpuIcon size={14} />模型</button>
           <button onClick={onOpenUsage}><ChartIcon size={14} />用量</button>
+          <button onClick={onOpenPermissions}><ShieldIcon size={14} />权限</button>
+          <button onClick={onOpenMemory}><LightbulbIcon size={14} />记忆</button>
           <button onClick={onOpenSettings}><SettingsIcon size={14} />设置</button>
         </div>
         <div className="theme-switch" role="group" aria-label="主题">

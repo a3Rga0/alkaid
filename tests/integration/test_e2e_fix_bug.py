@@ -24,7 +24,7 @@ def _api_key_available() -> bool:
     try:
         from alkaid.config import get_settings
 
-        return bool(get_settings().api_key)
+        return bool(get_settings().api_key.get_secret_value())
     except Exception:  # noqa: BLE001 - a broken environment just skips
         return False
 

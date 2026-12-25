@@ -58,12 +58,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from pathlib import Path
 
 from langchain_core.tools import StructuredTool
 
+from alkaid.runtime.process_env import sanitized_child_env
 from alkaid.tools._cage import tool_error
 
 SHELL_PATH = "powershell.exe"
@@ -75,7 +75,10 @@ SHELL_ARGS = ("-NoProfile", "-NonInteractive")
 interactive prompts (a command that would prompt fails instead of hanging
 the run). The command text is passed as a separate -Command argument."""
 
-UTF8_PREAMBLE = "$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+UTF8_PREAMBLE = (
+    "$OutputEncoding=[Console]::OutputEncoding="
+    "New-Object System.Text.UTF8Encoding($false); "
+)
 """Prepended to every command so BOTH of PowerShell's own text directions
 are UTF-8: strings PowerShell writes to the pipe, and strings it pipes
 into a native command's stdin (each has an independent encoding, and the
@@ -107,7 +110,26 @@ SHELL_TOOL_NAME = "run_command"
 """Name of the one tool this module builds."""
 
 
-def _decode_output(data: bytes) -> tuple[str, str | None]:
+def utf8_child_env() -> dict[str, str]:
+    """A copy of this process's environment forcing UTF-8 Python pipes.
+
+    Credential-shaped parent variables are removed first; the server may
+    hold provider keys that an arbitrary child command must not inherit.
+    ``PYTHONUTF8``/``PYTHONIOENCODING`` then make Python subprocesses encode
+    piped output as UTF-8 regardless of the machine locale (which on this
+    platform is not UTF-8), and ``PYTHONUNBUFFERED`` stops block buffering
+    so partial output survives a killed process. Harmless to anything that
+    is not Python. Every PowerShell subprocess this toolset spawns,
+    foreground or background, inherits this environment.
+    """
+    env = sanitized_child_env()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def decode_output(data: bytes) -> tuple[str, str | None]:
     """Decode captured command output deterministically, preferring UTF-8.
 
     Strict UTF-8 first (the contract the environment injection and the
@@ -120,7 +142,7 @@ def _decode_output(data: bytes) -> tuple[str, str | None]:
     non-clean-UTF-8 choice.
     """
     try:
-        return data.decode("utf-8-sig"), None
+        return data.decode("utf-8-sig").lstrip("\ufeff"), None
     except UnicodeDecodeError:
         pass
     try:
@@ -158,7 +180,7 @@ def _truncate_middle(text: str) -> tuple[str, bool]:
     return text[:head] + marker + text[len(text) - tail :], True
 
 
-async def _kill_tree(pid: int) -> None:
+async def kill_tree(pid: int) -> None:
     """Kill a process and everything it spawned, best-effort.
 
     ``taskkill /T /F`` walks the spawn tree and terminates it hard; any
@@ -175,6 +197,7 @@ async def _kill_tree(pid: int) -> None:
             str(pid),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            env=sanitized_child_env(),
         )
         await kill.wait()
     except OSError:
@@ -202,10 +225,7 @@ async def _run_command(root: Path, command: str, timeout_s: int | None) -> tuple
     # Layer 1: force Python children onto UTF-8 pipes regardless of the
     # machine locale, and unbuffered so partial output survives a timeout
     # kill; harmless to anything that is not Python.
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUNBUFFERED"] = "1"
+    env = utf8_child_env()
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -232,7 +252,7 @@ async def _run_command(root: Path, command: str, timeout_s: int | None) -> tuple
         timed_out = comm not in done
         capture_abandoned = False
         if timed_out:
-            await _kill_tree(proc.pid)
+            await kill_tree(proc.pid)
             if not comm.done():
                 # The tree kill could not reap the shell (unusual); kill the
                 # shell itself so the pipes close and the capture below ends.
@@ -265,10 +285,10 @@ async def _run_command(root: Path, command: str, timeout_s: int | None) -> tuple
         # way. The kill is itself protected: a second cancellation must
         # not skip it.
         try:
-            await _kill_tree(proc.pid)
+            await kill_tree(proc.pid)
         except asyncio.CancelledError:
             try:
-                await _kill_tree(proc.pid)
+                await kill_tree(proc.pid)
             except BaseException:
                 pass
         except BaseException:
@@ -277,15 +297,17 @@ async def _run_command(root: Path, command: str, timeout_s: int | None) -> tuple
         raise
     try:
         out_bytes, err_bytes = comm.result()
-    except (OSError, asyncio.CancelledError) as e:
+    except asyncio.CancelledError:
+        raise
+    except OSError as e:
         if capture_abandoned:
             out_bytes, err_bytes = b"", b""
         else:
             raise tool_error("IO_ERROR", f"cannot collect command output: {e.strerror or e}") from None
     duration_s = time.monotonic() - started
 
-    stdout_text, stdout_note = _decode_output(out_bytes)
-    stderr_text, stderr_note = _decode_output(err_bytes)
+    stdout_text, stdout_note = decode_output(out_bytes)
+    stderr_text, stderr_note = decode_output(err_bytes)
     decode_notes: list[str] = []
     if stdout_note:
         decode_notes.append(f"stdout {stdout_note}")

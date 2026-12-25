@@ -4,10 +4,66 @@ on sys.path, so test modules import it as a plain module)."""
 import json
 from typing import Any
 
+import httpx
+import openai
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+
+def provider_error(
+    message: str = "rate limited", status: int = 429
+) -> openai.RateLimitError:
+    """A realistic openai.RateLimitError for fallback-chain tests."""
+    request = httpx.Request("POST", "http://testserver/v1/chat/completions")
+    response = httpx.Response(status, request=request, text=message)
+    return openai.RateLimitError(message, response=response, body=None)
+
+
+class RaisingFakeModel(BaseChatModel):
+    """Raises one scripted provider error per call, then stops refusing.
+
+    ``errors`` pops front-to-back: a call with an error left raises it
+    before yielding anything (the stream-head failure the fallback
+    wrapper switches on); once the list is empty the model yields one
+    empty chunk, so pairing it ahead of a good fake in a chain exercises
+    exactly one refused attempt.
+    """
+
+    errors: list[Any] = []
+    calls: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "raising-fake"
+
+    def bind_tools(self, tools, **kwargs):  # tools are ignored: the script drives responses
+        return self
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        yield ChatGenerationChunk(message=AIMessageChunk(content=""))
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return ChatResult(generations=[ChatGeneration(message=AIMessageChunk(content=""))])
 
 
 class FakeToolCallingModel(FakeMessagesListChatModel):
@@ -157,3 +213,26 @@ def turn_from(
 ) -> list[AIMessageChunk]:
     """Alias of :func:`streamed_turn` for terse test tables."""
     return streamed_turn(thinking, text, tool_calls, message_id)
+
+
+class MidStreamBreakModel(StreamingFakeModel):
+    """Streams its scripted turn, then refuses mid-stream.
+
+    The refusal lands AFTER chunks have left the stream (the produced
+    path in the fallback wrapper): the wrapper advances the chain and
+    re-raises, so the node-level retry resumes on the backup - the
+    mid-stream break whose duplicate-prefix exposure is a documented
+    inherited defect, exercised by the switch-event tests.
+    """
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ):
+        turn = self.turns.pop(0) if self.turns else [AIMessageChunk(content="")]
+        for chunk in turn:
+            yield ChatGenerationChunk(message=chunk)
+        raise provider_error("stream broke mid-turn")

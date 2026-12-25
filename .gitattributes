@@ -1,0 +1,22 @@
+# Line endings are part of the contract: text files are stored with LF in
+# the repository and checked out natively, whatever a machine's
+# core.autocrlf happens to be. Binary payloads are never converted.
+* text=auto
+
+# Windows launchers must keep CRLF on checkout.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary payloads: no end-of-line conversion, no diff mangling.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.zip binary
+*.woff binary
+*.woff2 binary
+*.db binary

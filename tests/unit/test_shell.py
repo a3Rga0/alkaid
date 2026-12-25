@@ -25,9 +25,9 @@ from alkaid.tools.shell import (
     CAPTURE_GRACE_S,
     MAX_OUTPUT_CHARS,
     SHELL_TOOL_NAME,
-    _decode_output,
     _run_command,
     _truncate_middle,
+    decode_output,
     make_run_command_tool,
 )
 
@@ -56,18 +56,19 @@ def _error_of(exc: pytest.ExceptionInfo) -> dict:
 
 
 def test_decode_output_prefers_clean_utf8_and_strips_bom():
-    assert _decode_output(b"hello") == ("hello", None)
-    assert _decode_output(b"\xef\xbb\xbfhello") == ("hello", None)
+    assert decode_output(b"hello") == ("hello", None)
+    assert decode_output(b"\xef\xbb\xbfhello") == ("hello", None)
+    assert decode_output(b"\xef\xbb\xbf\xef\xbb\xbfhello") == ("hello", None)
 
 
 def test_decode_output_falls_back_to_gbk_with_disclosure():
-    text, note = _decode_output("中文探针".encode("gbk"))
+    text, note = decode_output("中文探针".encode("gbk"))
     assert text == "中文探针"
     assert note is not None and "GBK" in note
 
 
 def test_decode_output_lossy_when_neither_codec_is_valid():
-    text, note = _decode_output(b"\x80\xbf\x81")
+    text, note = decode_output(b"\x80\xbf\x81")
     assert "�" in text
     assert note is not None and "lossy" in note
 
@@ -122,6 +123,23 @@ async def test_chinese_piped_into_native_stdin_round_trips(tmp_path: Path):
     assert envelope["exit_code"] == 0
     assert envelope["stdout"].strip() == "中文探针"
     assert envelope["encoding_note"] is None
+
+
+async def test_shell_child_does_not_inherit_provider_credentials(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("ALKAI_API_KEY", "parent-provider-key")
+    monkeypatch.setenv("BOCHA_API_KEY", "parent-search-key")
+    envelope = _decode_envelope(
+        await _run_command(
+            tmp_path,
+            "python -c \"import os; print(os.environ.get('ALKAI_API_KEY')); "
+            "print(os.environ.get('BOCHA_API_KEY')); print(bool(os.environ.get('PATH')))\"",
+            None,
+        )
+    )
+    assert envelope["exit_code"] == 0
+    assert envelope["stdout"].splitlines() == ["None", "None", "True"]
 
 
 async def test_python_children_run_unbuffered(tmp_path: Path):

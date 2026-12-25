@@ -133,6 +133,45 @@ async def test_purge_project_memory_leaves_user_tier():
     assert await store.aget(USER_NAMESPACE, "u") is not None
 
 
+async def test_memory_search_multi_term_and_scores_key_hits_first():
+    """Retrieval quality: whitespace terms AND together, and an item whose
+    key carries the term outranks an item that only mentions it in content."""
+    store = InMemoryStore()
+    save, search = make_memory_tools(store, "E:/ws")
+    await save.ainvoke({"scope": "user", "key": "editor", "content": "prefers vim keybindings"})
+    await save.ainvoke({"scope": "project", "key": "tools", "content": "the editor is vscode"})
+
+    found = json.loads(await search.ainvoke({"scope": "both", "keyword": "editor vim"}))
+    keys = [item["key"] for item in found["items"]]
+    assert keys == ["editor"], "an item missing one term must drop out of an AND search"
+    assert found["items"][0]["score"] >= 3
+
+    both = json.loads(await search.ainvoke({"scope": "both", "keyword": "editor"}))
+    assert [item["key"] for item in both["items"]] == ["editor", "tools"]
+
+
+async def test_memory_expiry_filters_snapshot_and_search():
+    """A TTL hides aged items from both read paths - the run-start snapshot
+    never injects a fact the search path would have hidden - while the
+    rows stay stored for the management surface to delete."""
+    from datetime import datetime, timedelta, timezone
+
+    store = InMemoryStore()
+    save, search = make_memory_tools(store, "E:/ws", memory_ttl_days=30)
+    await save.ainvoke({"scope": "user", "key": "fresh", "content": "fresh fact"})
+    await save.ainvoke({"scope": "project", "key": "stale", "content": "stale fact"})
+    aged = datetime.now(timezone.utc) - timedelta(days=365)
+    store._data[project_namespace("E:/ws")]["stale"].updated_at = aged
+
+    snapshot = await load_memory_snapshot(store, "E:/ws", memory_ttl_days=30)
+    assert snapshot["project"] == []
+    assert any(item["key"] == "fresh" for item in snapshot["user"])
+
+    found = json.loads(await search.ainvoke({"scope": "both"}))
+    assert found["count"] == 1 and found["items"][0]["key"] == "fresh"
+    assert await store.aget(project_namespace("E:/ws"), "stale") is not None
+
+
 async def test_graph_run_saves_memory_and_next_thread_sees_it(tmp_path: Path):
     ws = tmp_path / "ws"
     ws.mkdir()

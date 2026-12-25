@@ -27,7 +27,12 @@ from langchain_core.messages import AIMessage
 from langgraph.errors import GraphRecursionError
 
 from alkaid.agent.graph import RECURSION_LIMIT
-from alkaid.agent.model import build_chat_model
+from alkaid.agent.model import (
+    build_chat_model,
+    build_chat_model_chain,
+    chain_model_limits,
+    resolve_model_chain,
+)
 from alkaid.agent.runner import RunRunner, WorkspaceMismatchError
 from alkaid.agent.trace import content_text
 from alkaid.config import get_settings
@@ -74,12 +79,54 @@ async def run_task(
     submitting the task - a pending approval is answered first, an
     unfinished (crashed) run is replayed first - and refuses to resume a
     thread that belongs to a different workspace.
+
+    Spend budgets are a server-side guard and are deliberately not
+    enforced here: a durable run resolves the same profile chain the
+    server would (model, fallback links, prices, and context limits
+    alike), but no token or cost ceiling stops a CLI run.
     """
     runner = RunRunner(db_path)
     try:
         # The model resolves in this module's namespace so tests (and any
-        # other embedder) keep one seam to inject a double through.
-        chat_model = model if model is not None else build_chat_model(get_settings())
+        # other embedder) keep one seam to inject a double through. A
+        # durable run resolves the same profile chain the server would
+        # (stored profiles and inline overrides over the environment), so
+        # the CLI inherits fallback, pricing, and context limits without
+        # its own wiring - a single-entry chain rides the fallback wrapper
+        # too, for the runtime log a priced profile needs. An injected
+        # model or an in-memory run keeps the plain path.
+        chat_model = model
+        model_limits = None
+        if chat_model is None:
+            if db_path is not None:
+                from alkaid.runtime.storage import AppSettingsStore, ModelProfileStore
+
+                profile_store = ModelProfileStore(db_path)
+                try:
+                    credentials = {
+                        row["id"]: credentials_row
+                        for row in profile_store.list()
+                        if (credentials_row := profile_store.credentials(row["id"]))
+                        is not None
+                    }
+                finally:
+                    profile_store.close()
+                settings_store = AppSettingsStore(db_path)
+                try:
+                    stored = settings_store.get_all()
+                finally:
+                    settings_store.close()
+                inline = {
+                    key: stored[key] for key in ("model", "base_url", "api_key")
+                    if key in stored
+                }
+                chain = resolve_model_chain(
+                    credentials, stored.get("model_profile"), get_settings(), inline=inline
+                )
+                chat_model = build_chat_model_chain(chain, builder=build_chat_model)
+                model_limits = chain_model_limits(chain)
+            else:
+                chat_model = build_chat_model(get_settings())
         handle = await runner.start_run(
             task,
             thread_id=thread_id,
@@ -89,6 +136,7 @@ async def run_task(
             approval_prompt=approval_prompt,
             workspace=workspace,
             recursion_limit=recursion_limit,
+            model_limits=model_limits,
             echo=echo,
         )
         outcome = await runner.wait(handle.run_id)
@@ -150,8 +198,9 @@ def main(argv: list[str] | None = None) -> int:
     # Windows: redirected stdout can default to the locale codec (e.g. gbk),
     # which cannot encode arbitrary model output; force UTF-8 with replacement
     # so printing the trace never crashes after the run has finished.
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description="Run one task through the Alkaid agent graph.")
     parser.add_argument("task", help="Natural-language task for the agent.")

@@ -141,6 +141,138 @@ def test_multi_tool_batch_cut_is_all_or_nothing():
     assert kept[0].id == "task-0"
 
 
+def test_compact_history_anchors_delivered_steer_messages():
+    """Every delivered steer (the ``steer-`` id prefix) survives the cut
+    like the task message does: once the run has acted on a steered
+    instruction, dropping it would make the queue consider the row
+    undelivered and re-inject it - and each injection re-arms the
+    tool-round budget, so the loop cannot end on its own. The scenario
+    uses a trailing result oversized for the whole budget, the one cut
+    that drops everything but the trailing exchange and the anchors."""
+    steer_ids = [f"steer-q-{i}" for i in range(3)]
+    history = _history(6, filler=300)
+    for index, steer_id in enumerate(steer_ids):
+        history.append(
+            HumanMessage(content=f"adjustment {index}", id=steer_id)
+        )
+        history.append(
+            AIMessage(
+                "",
+                tool_calls=[_call(f"c-s{index}", path=f"src/s{index}.py")],
+                id=f"ai-s{index}",
+            )
+        )
+        history.append(
+            ToolMessage(
+                content="r" * 300,
+                tool_call_id=f"c-s{index}",
+                name="read_file",
+                status="success",
+                id=f"tm-s{index}",
+            )
+        )
+    # the oversized trailing exchange: without anchoring, the cut below
+    # keeps only it (plus the task), dropping every steer message
+    history.append(
+        AIMessage(
+            "", tool_calls=[_call("c-big", path="huge.txt")], id="ai-big"
+        )
+    )
+    history.append(
+        ToolMessage(
+            content="y" * 4_000,
+            tool_call_id="c-big",
+            name="read_file",
+            status="success",
+            id="tm-big",
+        )
+    )
+    kept, removals = compact_history(history, max_tokens=500)
+    kept_ids = {m.id for m in kept}
+    assert removals, "the over-budget prefix must actually shrink"
+    assert kept[0].id == "task-0"
+    for steer_id in steer_ids:
+        assert steer_id in kept_ids
+        message = next(m for m in kept if m.id == steer_id)
+        assert isinstance(message, HumanMessage)
+    assert "ai-big" in kept_ids and "tm-big" in kept_ids
+    assert pairing_violations(kept) == []
+    # the anchors stay bounded by the steer ceiling, so convergence holds
+    for _ in range(3):
+        kept, removals = compact_history(kept, max_tokens=500)
+        if not removals:
+            break
+    assert not removals
+    assert {m.id for m in kept} >= {*steer_ids, "task-0"}
+
+
+async def test_calibrated_trigger_compacts_cjk_history(workspace: Path):
+    """A Chinese history the raw heuristic places below the threshold but
+    the calibrated estimate places above it: the usage-scaled trigger
+    compacts (pairs intact, task anchored) while the unscaled estimate
+    alone would let the same history through."""
+    from langchain_core.messages import SystemMessage
+
+    from alkaid.agent.context import estimate_history_tokens
+    from alkaid.agent.prompts import SYSTEM_PROMPT
+
+    filler = 400  # Chinese chars; the heuristic counts 4 per token
+    msgs = [HumanMessage(content="修复保留字的 bug 并用 pytest 验证", id="task-0")]
+    for i in range(5):
+        msgs.append(
+            AIMessage(
+                "",
+                tool_calls=[_call(f"c-{i}", path=f"src/模块_{i}.py")],
+                id=f"ai-{i}",
+            )
+        )
+        msgs.append(
+            ToolMessage(
+                content="中" * filler,
+                tool_call_id=f"c-{i}",
+                name="read_file",
+                status="success",
+                id=f"tm-{i}",
+            )
+        )
+
+    # The regime the test name promises, verified rather than assumed:
+    # raw below the threshold, raw times the calibration ratio above it.
+    threshold, target = 2_500, 1_000
+    ratio = 2.0
+    approx = estimate_history_tokens([SystemMessage(content=SYSTEM_PROMPT), *msgs])
+    assert approx <= threshold
+    assert approx * ratio > threshold
+
+    def build(calibration):
+        return build_agent(
+            FakeToolCallingModel(
+                responses=[
+                    AIMessage("", tool_calls=[_call("live-1", path="README.md")]),
+                    AIMessage("压缩后完成"),
+                ]
+            ),
+            workspace,
+            context_threshold_tokens=threshold,
+            context_target_tokens=target,
+            context_calibration=calibration,
+        )
+
+    # Control: without calibration the same history stays under the bar
+    # (proposal + result + final reply, nothing dropped).
+    plain = await build(None).ainvoke({"messages": list(msgs)}, _config())
+    assert len(plain["messages"]) == len(msgs) + 3
+
+    calibrated = await build(lambda estimated, prefix: ratio).ainvoke(
+        {"messages": list(msgs)}, _config()
+    )
+    messages = calibrated["messages"]
+    assert len(messages) < len(msgs)
+    assert isinstance(messages[0], HumanMessage) and messages[0].id == "task-0"
+    assert pairing_violations(messages) == []
+    assert messages[-1].content == "压缩后完成"
+
+
 async def test_todos_and_counter_survive_a_saver_rebuild(workspace: Path):
     """The new channels persist through a real SQLite saver: a graph
     rebuilt from the same database sees the todos, the round counter,
@@ -254,3 +386,35 @@ async def test_compacted_thread_continues_and_stays_valid(workspace: Path):
     assert isinstance(messages[0], HumanMessage) and messages[0].id == "task-0"
     # The second turn only appended (no compaction trigger at this size).
     assert len(messages) == size_after_first + 2
+
+
+async def test_calibration_receives_the_prefix_the_model_actually_saw(workspace: Path):
+    """The ratio denominator excludes tool results appended after the last
+    usage report: a large result grows the full estimate without dragging
+    the calibration ratio toward its clamp floor."""
+    seen: list[tuple[int, int]] = []
+
+    def spy(full: int, prefix: int) -> float | None:
+        seen.append((full, prefix))
+        return None
+
+    msgs = [HumanMessage(content="task", id="task-0")]
+    (workspace / "big.txt").write_text("x" * 40_000, encoding="utf-8")
+    agent = build_agent(
+        FakeToolCallingModel(
+            responses=[
+                AIMessage("", tool_calls=[_call("live-1", path="big.txt")]),
+                AIMessage("done"),
+            ]
+        ),
+        workspace,
+        context_calibration=spy,
+    )
+    await agent.ainvoke({"messages": msgs}, _config())
+    assert seen, "the context gate must consult calibration"
+    full, prefix = seen[-1]
+    # The 40k-char tool result (~10k heuristic tokens) arrived AFTER the
+    # AI message whose input report the ratio calibrates against: it rides
+    # the full estimate but not the prefix.
+    assert full - prefix >= 9_000
+    assert prefix > 0

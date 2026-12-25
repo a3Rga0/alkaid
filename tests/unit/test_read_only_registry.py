@@ -186,6 +186,36 @@ GIT_MUTATING_SUBCOMMANDS = {
 GIT_READ_SUBCOMMANDS = {"status", "diff", "--porcelain=v1", "-b", "--cached", "--"}
 
 
+LSP_SOURCE = Path(__file__).parents[2] / "alkaid" / "tools" / "lsp.py"
+
+
+def test_lsp_read_names_exact():
+    """The LSP toolset's name constants partition exactly: three
+    observers, one mutator, nothing else."""
+    from alkaid.tools.lsp import (
+        LSP_EDIT_TOOL_NAMES,
+        LSP_READ_TOOL_NAMES,
+        LSP_TOOL_NAMES,
+    )
+
+    assert LSP_READ_TOOL_NAMES == {"lsp_definition", "lsp_references", "lsp_diagnostics"}
+    assert LSP_EDIT_TOOL_NAMES == {"lsp_rename"}
+    assert LSP_TOOL_NAMES == LSP_READ_TOOL_NAMES | LSP_EDIT_TOOL_NAMES
+    assert "lsp_rename" not in LSP_READ_TOOL_NAMES
+
+
+def test_lsp_module_writes_only_via_the_atomic_edit_helper():
+    """The LSP module itself never mutates the filesystem: the rename's
+    writes go through file_edit's atomic-write helper under its lock, so
+    the static no-mutating-call guard holds for lsp.py too, and the two
+    rails it must ride are actually referenced."""
+    _no_mutating_file_api(LSP_SOURCE)
+    source = LSP_SOURCE.read_text(encoding="utf-8")
+    assert "_atomic_write_bytes" in source
+    assert "_reject_protected_path" in source
+    assert "_EDIT_LOCK" in source
+
+
 def test_git_registry_hands_out_exactly_the_two_views(tmp_path: Path):
     tools = make_git_tools(tmp_path)
     assert {tool.name for tool in tools} == {"git_status", "git_diff"}

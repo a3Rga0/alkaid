@@ -7,6 +7,7 @@ import sys
 import uuid
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 
 class _GUID(ctypes.Structure):
@@ -22,7 +23,7 @@ def _guid(value: str) -> _GUID:
     return _GUID.from_buffer_copy(uuid.UUID(value).bytes_le)
 
 
-def _method(obj: ctypes.c_void_p, index: int, restype: object, *argtypes: object):
+def _method(obj: ctypes.c_void_p, index: int, restype: Any, *argtypes: Any):
     vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p)).contents
     functions = ctypes.cast(vtable, ctypes.POINTER(ctypes.c_void_p))
     prototype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)

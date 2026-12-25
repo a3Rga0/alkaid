@@ -10,7 +10,13 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from alkaid import __version__
 from alkaid.config import get_settings
 from alkaid.agent.events import EventStore
-from alkaid.runtime.storage import SqliteIntentLedger, ThreadRegistry
+from alkaid.runtime.snapshots import SnapshotStore
+from alkaid.runtime.storage import (
+    SqliteIntentLedger,
+    TaskQueueStore,
+    ThreadBudgetStore,
+    ThreadRegistry,
+)
 
 app = typer.Typer(
     help="Alkaid - a Claude Code-like coding agent",
@@ -60,9 +66,10 @@ def threads_remove(
         None, "--db", help="SQLite session file (default: ALKAI_DB_PATH from settings)."
     ),
 ) -> None:
-    """Remove one thread: its registry entry, journal rows, and checkpoints.
+    """Remove one thread: its registry entry, journal rows, checkpoints,
+    events, queued rows, snapshots, and budget override.
 
-    The registry row goes last: the three stores share no transaction, so
+    The registry row goes last: the stores share no transaction, so
     an interrupted removal leaves the row in place and the command can
     simply be run again.
     """
@@ -80,6 +87,26 @@ def threads_remove(
         ledger.remove_thread(thread_id)
     finally:
         ledger.close()
+    budgets = ThreadBudgetStore(path)
+    try:
+        budgets.remove(thread_id)
+    finally:
+        budgets.close()
+    # Queued rows and snapshots die with the thread too - the same
+    # cascade the server-side removal runs: a recreated thread id must
+    # not inherit a foreign waiting queue (whose startup scan would
+    # resurrect the rows as ghost runs) or a ghost history of snapshot
+    # captures.
+    queue_store = TaskQueueStore(path)
+    try:
+        queue_store.remove_thread(thread_id)
+    finally:
+        queue_store.close()
+    snapshots = SnapshotStore(path)
+    try:
+        snapshots.remove_thread(thread_id)
+    finally:
+        snapshots.close()
     # The checkpointer's own tables (checkpoints, writes) go next; its
     # sync surface suffices here, no event-loop bridge involved. The run
     # records and events follow, then the registry row goes last: the

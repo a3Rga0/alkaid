@@ -26,8 +26,11 @@ import type {
   AlkaidEvent,
   ApprovalCall,
   RunStatus,
+  TaskStatus,
   Todo,
 } from '../types/events'
+import type { SnapshotRecord } from '../types/api'
+import type { PendingQueueItem } from '../types/queue'
 
 export type ToolCallStatus = 'proposed' | 'running' | 'success' | 'error'
 
@@ -53,6 +56,12 @@ export interface UserItem {
   key: string
   runId: string
   text: string
+  /**
+   * Set when this bubble is a mid-run steer rather than the run's task:
+   * the badge reads "干预" until the run's own delivery event (or the
+   * dispatch of the row that flipped back into a queued task) flips it.
+   */
+  steer?: { itemId: string; delivered: boolean }
 }
 
 export interface AssistantItem {
@@ -102,6 +111,28 @@ export interface SystemItem {
   text: string
 }
 
+/** How a background task's wait ended, stamped by its terminal event. */
+export type TaskEnd = 'exited' | 'stopped'
+
+export interface TaskItem {
+  kind: 'task'
+  key: string
+  runId: string
+  taskId: string
+  /** Null while the task runs; set by `task.exited` / `task.stopped`. */
+  end: TaskEnd | null
+}
+
+/** How a research subagent's run stands: running, or how it ended. */
+export type SubagentStatus = 'running' | 'completed' | 'budget_stopped' | 'timeout' | 'error' | string
+
+export interface SubagentItem {
+  kind: 'subagent'
+  key: string
+  runId: string
+  subagentId: string
+}
+
 export type TranscriptItem =
   | UserItem
   | AssistantItem
@@ -109,6 +140,19 @@ export type TranscriptItem =
   | ApprovalItem
   | FileChangeItem
   | SystemItem
+  | TaskItem
+  | SubagentItem
+  | ModelSwitchItem
+
+/** One model-chain fallback advance, shown as a quiet switch card. */
+export interface ModelSwitchItem {
+  kind: 'model-switch'
+  key: string
+  runId: string
+  from: string
+  to: string
+  reason: string
+}
 
 export interface RunView {
   runId: string
@@ -120,6 +164,64 @@ export interface RunView {
   endedAt: number | null
   durationS: number | null
   error: string | null
+  /** The pre-run snapshot id this run can be rolled back to, or null. */
+  snapshotId: string | null
+  /** 'ok' snapshots are safe to roll the whole run back; 'truncated' are not. */
+  snapshotStatus: string | null
+}
+
+export interface TaskView {
+  taskId: string
+  name: string | null
+  command: string
+  pid: number
+  status: TaskStatus
+  exitCode: number | null
+  startedAt: number
+  endedAt: number | null
+  durationS: number | null
+}
+
+/** One pending row of the thread's backend queue (the chip panel's data). */
+export interface QueueItemView {
+  itemId: string
+  kind: string
+  task: string
+  createdAt: number
+  /**
+   * True while the server stopped auto-dispatching this row over
+   * repeated budget refusals - the chip explains why the task waits.
+   * Rows rebuilt from queue events default to false; the next queue
+   * listing corrects them.
+   */
+  blocked: boolean
+}
+
+/**
+ * One research subagent's card state, keyed by its self-generated id (a
+ * tool coroutine cannot see the tool_call_id that spawned it, so the
+ * progress events and the task call's conclusion envelope are correlated
+ * through `subagent_id`). Progress events keep the trail current; the
+ * completed event stamps the terminal facts; the conclusion text itself
+ * is backfilled from the task call's `tool.output`.
+ */
+export interface SubagentView {
+  subagentId: string
+  goal: string
+  status: SubagentStatus
+  round: number
+  maxRounds: number
+  /** Tools the latest finished round used (the progress event's detail). */
+  detail: string
+  /** Null until the completed event stamps it. */
+  roundsUsed: number | null
+  durationS: number | null
+  usage: Record<string, unknown> | null
+  /** Backfilled from the task call's conclusion envelope; null before it. */
+  conclusion: string | null
+  conclusionTruncated: boolean
+  filesConsulted: string[] | null
+  filesConsultedTruncated: boolean
 }
 
 export interface ThreadViewState {
@@ -133,6 +235,23 @@ export interface ThreadViewState {
   toolCalls: Record<string, ToolCallView>
   runs: RunView[]
   todos: Todo[]
+  /** Background terminal tasks keyed by task id; they outlive their run. */
+  tasks: Record<string, TaskView>
+  /**
+   * The thread's snapshots from the REST listing. Outside the event log on
+   * purpose: pre-restore snapshots (and snapshots of runs whose events were
+   * lost) never emit events, so this index is their only source.
+   */
+  snapshots: SnapshotRecord[]
+  /**
+   * The backend queue's pending rows as the queue.* events rebuilt them.
+   * The REST pull on thread load replaces the whole list (rows parked
+   * before this page opened never emitted an event here); only after_run
+   * rows are shown as waiting chips - pending steer rows are the bubbles.
+   */
+  queue: QueueItemView[]
+  /** Research subagent cards keyed by their self-generated id. */
+  subagents: Record<string, SubagentView>
 }
 
 export function initialState(threadId: string): ThreadViewState {
@@ -145,7 +264,22 @@ export function initialState(threadId: string): ThreadViewState {
     toolCalls: {},
     runs: [],
     todos: [],
+    tasks: {},
+    snapshots: [],
+    queue: [],
+    subagents: {},
   }
+}
+
+/** Map the REST queue listing onto the event-derived view's shape. */
+export function queueViewFromRows(rows: PendingQueueItem[]): QueueItemView[] {
+  return rows.map((row) => ({
+    itemId: row.item_id,
+    kind: row.kind,
+    task: row.task,
+    createdAt: row.created_at,
+    blocked: row.blocked === true,
+  }))
 }
 
 export function isRunActive(status: RunStatus): boolean {
@@ -154,6 +288,19 @@ export function isRunActive(status: RunStatus): boolean {
 
 export function activeRun(state: ThreadViewState): RunView | null {
   return state.runs.find((r) => isRunActive(r.status)) ?? null
+}
+
+/**
+ * Whether the thread waits on its queue with no run to watch: pending
+ * after_run rows and no active run. This is the state in which nothing
+ * else observes the thread (no live stream, no watchdog target), so the
+ * controller must poll the queue itself - each poll also kicks the
+ * server's dispatch, and the events tail it pulls surfaces a dispatched
+ * run the moment one starts. Pending steer rows do not count: they
+ * target a live run, and if that run died the rows flip into after_run.
+ */
+export function queueWatchActive(state: ThreadViewState): boolean {
+  return activeRun(state) === null && state.queue.some((row) => row.kind === 'after_run')
 }
 
 /** The approval ask still waiting for an answer, if any. */
@@ -202,6 +349,8 @@ export function applyEvent(state: ThreadViewState, event: AlkaidEvent): ThreadVi
             endedAt: null,
             durationS: null,
             error: null,
+            snapshotId: null,
+            snapshotStatus: null,
           },
         ]
       } else {
@@ -258,6 +407,9 @@ export function applyEvent(state: ThreadViewState, event: AlkaidEvent): ThreadVi
         status: event.status === 'error' ? 'error' : 'success',
         output: event.content,
       }))
+      if (event.name === 'task') {
+        backfillSubagentConclusion(next, event)
+      }
       break
     }
     case 'file.changed': {
@@ -277,6 +429,173 @@ export function applyEvent(state: ThreadViewState, event: AlkaidEvent): ThreadVi
     }
     case 'todo.updated': {
       next.todos = event.todos
+      break
+    }
+    case 'snapshot.created': {
+      // Attaches the run's rollback handle; arrives before any model
+      // activity of the run, so the run view always exists here.
+      next.runs = state.runs.map((r) =>
+        r.runId === event.run_id
+          ? { ...r, snapshotId: event.snapshot_id, snapshotStatus: event.status }
+          : r,
+      )
+      break
+    }
+    case 'task.started': {
+      next.tasks = {
+        ...state.tasks,
+        [event.task_id]: {
+          taskId: event.task_id,
+          name: event.name,
+          command: event.command,
+          pid: event.pid,
+          status: 'running',
+          exitCode: null,
+          startedAt: event.ts,
+          endedAt: null,
+          durationS: null,
+        },
+      }
+      transcript.push({
+        kind: 'task',
+        key: `tk-${event.seq}`,
+        runId: event.run_id,
+        taskId: event.task_id,
+        end: null,
+      })
+      break
+    }
+    case 'task.exited': {
+      const base = state.tasks[event.task_id] ?? unknownTask(event.task_id, event.ts)
+      next.tasks = {
+        ...state.tasks,
+        [event.task_id]: {
+          ...base,
+          status: 'exited',
+          exitCode: event.exit_code,
+          durationS: event.duration_s,
+          endedAt: event.ts,
+        },
+      }
+      stampTaskEnd(transcript, event.task_id, 'exited', event.seq)
+      break
+    }
+    case 'task.stopped': {
+      const base = state.tasks[event.task_id] ?? unknownTask(event.task_id, event.ts)
+      next.tasks = {
+        ...state.tasks,
+        [event.task_id]: { ...base, status: 'stopped', endedAt: event.ts },
+      }
+      stampTaskEnd(transcript, event.task_id, 'stopped', event.seq)
+      break
+    }
+    case 'steer.queued': {
+      // A mid-run interjection renders as a user bubble with a badge;
+      // its queue row is steer-kind, so it never shows as a waiting chip.
+      transcript.push({
+        kind: 'user',
+        key: `sq-${event.seq}`,
+        runId: event.target_run_id,
+        text: event.task,
+        steer: { itemId: event.item_id, delivered: false },
+      })
+      break
+    }
+    case 'steer.delivered': {
+      stampSteerDelivered(transcript, event.item_id)
+      break
+    }
+    case 'queue.enqueued': {
+      if (!next.queue.some((row) => row.itemId === event.item_id)) {
+        next.queue = [
+          ...next.queue,
+          {
+            itemId: event.item_id,
+            kind: event.kind,
+            task: event.task,
+            createdAt: event.ts,
+            blocked: false,
+          },
+        ]
+      }
+      break
+    }
+    case 'queue.dispatched': {
+      next.queue = next.queue.filter((row) => row.itemId !== event.item_id)
+      // A dispatched row may be a steer that flipped back into a queued
+      // task after its run ended: the bubble's badge settles here too.
+      stampSteerDelivered(transcript, event.item_id)
+      break
+    }
+    case 'queue.canceled': {
+      next.queue = next.queue.filter((row) => row.itemId !== event.item_id)
+      break
+    }
+    case 'model.switched': {
+      // A run-scoped fact of the model layer: the chain advanced before
+      // the backup's first token, so the card sits exactly where the
+      // primary stopped answering. Model activity, so it also proves a
+      // pending approval was answered (markApprovalEnd does not skip it).
+      transcript.push({
+        kind: 'model-switch',
+        key: `ms-${event.seq}`,
+        runId: event.run_id,
+        from: event.from_profile,
+        to: event.to_profile,
+        reason: event.reason,
+      })
+      break
+    }
+    case 'subagent.progress': {
+      // The card follows the task tool call that dispatched it; progress
+      // events arrive while that call runs, so the transcript item lands
+      // right after it in the run's activity sequence.
+      const base = state.subagents[event.subagent_id]
+      next.subagents = {
+        ...state.subagents,
+        [event.subagent_id]: {
+          subagentId: event.subagent_id,
+          goal: event.goal !== '' ? event.goal : base?.goal ?? '',
+          status: base?.status ?? 'running',
+          round: event.round,
+          maxRounds: event.max_rounds,
+          detail: event.detail,
+          roundsUsed: base?.roundsUsed ?? null,
+          durationS: base?.durationS ?? null,
+          usage: base?.usage ?? null,
+          conclusion: base?.conclusion ?? null,
+          conclusionTruncated: base?.conclusionTruncated ?? false,
+          filesConsulted: base?.filesConsulted ?? null,
+          filesConsultedTruncated: base?.filesConsultedTruncated ?? false,
+        },
+      }
+      pushSubagentItem(transcript, event.run_id, event.subagent_id, event.seq)
+      break
+    }
+    case 'subagent.completed': {
+      // Terminal stamp, never regressing an already-terminal card (the
+      // same idempotence the task cards keep under replay).
+      const base = state.subagents[event.subagent_id]
+      const reported = event.status !== '' ? event.status : base?.status ?? 'error'
+      next.subagents = {
+        ...state.subagents,
+        [event.subagent_id]: {
+          subagentId: event.subagent_id,
+          goal: event.goal !== '' ? event.goal : base?.goal ?? '',
+          status: base !== undefined && base.status !== 'running' ? base.status : reported,
+          round: base?.round ?? 0,
+          maxRounds: base?.maxRounds ?? 0,
+          detail: base?.detail ?? '',
+          roundsUsed: event.rounds_used,
+          durationS: event.duration_s,
+          usage: event.usage,
+          conclusion: base?.conclusion ?? null,
+          conclusionTruncated: base?.conclusionTruncated ?? false,
+          filesConsulted: base?.filesConsulted ?? null,
+          filesConsultedTruncated: base?.filesConsultedTruncated ?? false,
+        },
+      }
+      pushSubagentItem(transcript, event.run_id, event.subagent_id, event.seq)
       break
     }
     case 'run.completed': {
@@ -329,9 +648,56 @@ export function backfillEvents(state: ThreadViewState, batch: AlkaidEvent[]): Th
   const fresh = batch.filter((e) => !known.has(e.seq))
   if (fresh.length === 0) return state
   const merged = [...state.events, ...fresh].sort((a, b) => a.seq - b.seq)
-  let replayed = initialState(state.threadId)
+  // REST-only collections and local overlays are not present in the event
+  // log. Preserve them across replay instead of resetting to a bare state.
+  const optimisticUsers = state.transcript.filter(
+    (item): item is UserItem => item.kind === 'user' && item.key.startsWith('u-opt-'),
+  )
+  const submitted = state.transcript.filter(
+    (item): item is ApprovalItem => item.kind === 'approval' && item.submitted !== null,
+  )
+  const forced = state.transcript.filter(
+    (item): item is SystemItem => item.kind === 'system' && item.key.startsWith('s-force-'),
+  )
+  let replayed: ThreadViewState = {
+    ...initialState(state.threadId),
+    snapshots: state.snapshots,
+    queue: state.queue,
+  }
   for (const event of merged) {
     replayed = applyEvent(replayed, event)
+  }
+  for (const user of optimisticUsers) {
+    if (!replayed.transcript.some((item) => item.kind === 'user' && item.runId === user.runId)) {
+      replayed = { ...replayed, transcript: [...replayed.transcript, user] }
+    }
+  }
+  for (const approval of submitted) {
+    if (approval.submitted === null) continue
+    const current = replayed.transcript.find(
+      (item): item is ApprovalItem => item.kind === 'approval' && item.key === approval.key,
+    )
+    if (current?.end === null) {
+      replayed = markSubmitted(replayed, approval.runId, approval.submitted, approval.key)
+    }
+    // A later event may already have ended this ask during replay. Restore
+    // only this card's local receipt; never stamp a newer pending ask of the
+    // same run with an older submission.
+    replayed = {
+      ...replayed,
+      transcript: replayed.transcript.map((item) =>
+        item.kind === 'approval' && item.key === approval.key
+          ? { ...item, submitted: approval.submitted }
+          : item,
+      ),
+    }
+  }
+  for (const note of forced) {
+    const runId = note.key.slice('s-force-'.length)
+    const previous = state.runs.find((run) => run.runId === runId)
+    if (previous !== undefined) {
+      replayed = forceRunTerminal(replayed, runId, previous.status, note.text)
+    }
   }
   return replayed
 }
@@ -383,12 +749,15 @@ export function markSubmitted(
   state: ThreadViewState,
   runId: string,
   decisions: { tool_call_id: string; decision: 'allow' | 'deny'; remember?: boolean }[],
+  key?: string,
 ): ThreadViewState {
   const transcript = state.transcript.map((item) => {
-    if (item.kind === 'approval' && item.runId === runId && item.end === null) {
-      return { ...item, submitted: decisions, end: 'answered' as const }
-    }
-    return item
+    if (item.kind !== 'approval' || item.end !== null) return item
+    // A live submit answers the run's whole pending ask set (one POST per
+    // run); a backfill restore passes the card key so an older receipt never
+    // lands on a newer pending ask of the same run.
+    const matches = key === undefined ? item.runId === runId : item.key === key
+    return matches ? { ...item, submitted: decisions, end: 'answered' as const } : item
   })
   const runs = state.runs.map((r) =>
     r.runId === runId && r.status === 'awaiting_approval' ? { ...r, status: 'running' as const } : r,
@@ -407,6 +776,28 @@ export function applyRunRow(state: ThreadViewState, row: { run_id: string; statu
 }
 
 function markApprovalEnd(transcript: TranscriptItem[], event: AlkaidEvent): void {
+  // Background-task events fire outside any run's turn (a task exiting
+  // while a later run waits for approval, say), so a higher seq on one of
+  // them proves nothing about whether the ask was answered. Run-boundary
+  // snapshots likewise precede any ask of their own run, and queue/steer
+  // facts ride the thread timeline without touching any run's turn.
+  // Subagent progress is a nested agent's fact, not this run's own model
+  // activity, so it is withheld as approval evidence the same way.
+  if (
+    event.type === 'task.started' ||
+    event.type === 'task.exited' ||
+    event.type === 'task.stopped' ||
+    event.type === 'snapshot.created' ||
+    event.type === 'steer.queued' ||
+    event.type === 'steer.delivered' ||
+    event.type === 'queue.enqueued' ||
+    event.type === 'queue.dispatched' ||
+    event.type === 'queue.canceled' ||
+    event.type === 'subagent.progress' ||
+    event.type === 'subagent.completed'
+  ) {
+    return
+  }
   for (let i = transcript.length - 1; i >= 0; i--) {
     const item = transcript[i]
     if (item.kind !== 'approval') continue
@@ -418,6 +809,121 @@ function markApprovalEnd(transcript: TranscriptItem[], event: AlkaidEvent): void
     }
     break
   }
+}
+
+/** Flip the newest steer bubble of one queue item to delivered. */
+function stampSteerDelivered(transcript: TranscriptItem[], itemId: string): void {
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const item = transcript[i]
+    if (item.kind !== 'user' || item.steer === undefined) continue
+    if (item.steer.itemId !== itemId) continue
+    if (!item.steer.delivered) {
+      transcript[i] = { ...item, steer: { ...item.steer, delivered: true } }
+    }
+    return
+  }
+}
+
+/** Placeholder view for a terminal event whose start event was never seen. */
+function unknownTask(taskId: string, ts: number): TaskView {
+  return {
+    taskId,
+    name: null,
+    command: '',
+    pid: 0,
+    status: 'running',
+    exitCode: null,
+    startedAt: ts,
+    endedAt: null,
+    durationS: null,
+  }
+}
+
+/** Stamp the wait-end of the newest open task item, or surface a terminal-only one. */
+function stampTaskEnd(
+  transcript: TranscriptItem[],
+  taskId: string,
+  end: TaskEnd,
+  seq: number,
+): void {
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const item = transcript[i]
+    if (item.kind !== 'task' || item.taskId !== taskId) continue
+    if (item.end === null) transcript[i] = { ...item, end }
+    return
+  }
+  transcript.push({ kind: 'task', key: `tk-${seq}`, runId: '', taskId, end })
+}
+
+/**
+ * One card per subagent: the first event that mentions an id creates its
+ * transcript item (behind the task tool call that dispatched it), later
+ * ones only find it. A lone completed or conclusion event still builds
+ * the card, so a partial replay shows what it can prove.
+ */
+function pushSubagentItem(
+  transcript: TranscriptItem[],
+  runId: string,
+  subagentId: string,
+  seq: number,
+): void {
+  if (transcript.some((i) => i.kind === 'subagent' && i.subagentId === subagentId)) return
+  transcript.push({ kind: 'subagent', key: `sa-${seq}`, runId, subagentId })
+}
+
+/**
+ * Fold a successful task call's conclusion envelope back into its
+ * subagent card. The conclusion text rides the tool output (the custom
+ * completion event stays small), and the envelope's `subagent_id` is the
+ * join key - a tool coroutine cannot report the tool_call_id that spawned
+ * it. Error envelopes and foreign payloads fail the shape checks quietly;
+ * a card whose events were never seen is still created from the envelope.
+ */
+function backfillSubagentConclusion(
+  next: ThreadViewState,
+  event: Extract<AlkaidEvent, { type: 'tool.output' }>,
+): void {
+  let payload: unknown
+  try {
+    payload = JSON.parse(event.content)
+  } catch {
+    return
+  }
+  if (typeof payload !== 'object' || payload === null) return
+  const record = payload as Record<string, unknown>
+  if (record['error'] !== undefined) return
+  const subagentId = record['subagent_id']
+  if (typeof subagentId !== 'string' || subagentId === '') return
+  const base = next.subagents[subagentId]
+  const reported = record['status']
+  const status: SubagentStatus =
+    base !== undefined && base.status !== 'running'
+      ? base.status
+      : typeof reported === 'string' && reported !== ''
+        ? reported
+        : 'completed'
+  const files = Array.isArray(record['files_consulted'])
+    ? record['files_consulted'].filter((path): path is string => typeof path === 'string')
+    : base?.filesConsulted ?? null
+  next.subagents = {
+    ...next.subagents,
+    [subagentId]: {
+      subagentId,
+      goal: base?.goal ?? '',
+      status,
+      round: base?.round ?? 0,
+      maxRounds: base?.maxRounds ?? 0,
+      detail: base?.detail ?? '',
+      roundsUsed: typeof record['rounds_used'] === 'number' ? record['rounds_used'] : base?.roundsUsed ?? null,
+      durationS: typeof record['duration_s'] === 'number' ? record['duration_s'] : base?.durationS ?? null,
+      usage: base?.usage ?? null,
+      conclusion: typeof record['conclusion'] === 'string' ? record['conclusion'] : base?.conclusion ?? null,
+      conclusionTruncated: record['conclusion_truncated'] === true || (base?.conclusionTruncated ?? false),
+      filesConsulted: files,
+      filesConsultedTruncated: record['files_consulted_truncated'] === true || (base?.filesConsultedTruncated ?? false),
+    },
+  }
+  pushSubagentItem(next.transcript, event.run_id, subagentId, event.seq)
 }
 
 function appendDelta(transcript: TranscriptItem[], event: Extract<AlkaidEvent, { type: 'message.delta' }>): void {
@@ -516,7 +1022,11 @@ function findToolCallForPath(
     const item = transcript[i]
     if (item.kind !== 'tool' || item.runId !== runId) continue
     const tc = toolCalls[item.toolCallId]
-    if (tc !== undefined && samePath(tc.args['path'], path)) {
+    if (tc === undefined) continue
+    // Edit tools name their target `path`; the language-server rename
+    // names the queried file `file` while its events cover every file
+    // the server rewrote, so both keys are tried against the event path.
+    if (samePath(tc.args['path'], path) || samePath(tc.args['file'], path)) {
       return item.toolCallId
     }
   }

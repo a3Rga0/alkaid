@@ -14,7 +14,11 @@ import {
 /** Pick the one argument worth showing inline (path, command, …). */
 function summarizeArgs(tc: ToolCallView): string {
   const source = { ...tc.args, ...(tc.input ?? {}) }
-  const preferred = ['path', 'file_path', 'command', 'cmd', 'pattern', 'query', 'url', 'skill']
+  const preferred = [
+    'path', 'file_path', 'command', 'cmd', 'pattern', 'query', 'url', 'skill', 'task_id',
+    // the subagent dispatch tool: the goal names the research
+    'subagent_id', 'goal', 'description',
+  ]
   for (const key of preferred) {
     const value = source[key]
     if (typeof value === 'string' && value !== '') return value
@@ -27,11 +31,16 @@ function summarizeArgs(tc: ToolCallView): string {
 
 function toolLabel(name: string): string {
   const value = name.toLowerCase()
+  // The subagent dispatch tool is exactly 'task'; the substring matches
+  // below keep the background terminal task tools (task_start, ...) labeled.
+  if (value === 'task') return '派出子代理'
   if (value.includes('skill')) return '使用技能'
+  if (value.includes('task') || value.includes('port')) return '后台任务'
   if (value.includes('edit') || value.includes('write') || value.includes('replace')) return '编辑'
   if (value.includes('read')) return '读取'
   if (value.includes('command') || value.includes('bash') || value.includes('shell')) return '运行命令'
   if (value.includes('browser')) return '使用浏览器'
+  if (value.includes('fetch')) return '访问网页'
   if (value.includes('search') || value.includes('grep')) return '搜索'
   if (value.includes('list')) return '列出内容'
   return name
@@ -39,9 +48,13 @@ function toolLabel(name: string): string {
 
 function ToolGlyph({ name }: { name: string }): React.JSX.Element {
   const value = name.toLowerCase()
+  // Exact 'task' is the subagent dispatch: the research glyph the
+  // subagent card itself uses, not the terminal-task one.
+  if (value === 'task') return <SearchIcon size={15} />
+  if (value.includes('task') || value.includes('port')) return <TerminalIcon size={15} />
   if (value.includes('edit') || value.includes('write') || value.includes('replace')) return <PencilIcon size={15} />
   if (value.includes('command') || value.includes('bash') || value.includes('shell')) return <TerminalIcon size={15} />
-  if (value.includes('browser')) return <GlobeIcon size={15} />
+  if (value.includes('browser') || value.includes('fetch')) return <GlobeIcon size={15} />
   if (value.includes('search') || value.includes('grep') || value.includes('list')) return <SearchIcon size={15} />
   if (value.includes('read')) return <FileIcon size={15} />
   return <ToolIcon size={15} />

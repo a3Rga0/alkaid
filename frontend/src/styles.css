@@ -27,6 +27,7 @@
 
   --ok: #16a34a;
   --warn: #b45309;
+  --warn-strong: #ea580c;
   --err: #dc2626;
   --radius: 8px;
 
@@ -35,6 +36,7 @@
   --chip-ok-text: #15803d;
   --chip-warn-bg: #fdf1e0;
   --chip-warn-text: #b45309;
+  --chip-timeout-text: #c2410c;
   --chip-err-bg: #fdecec;
   --chip-err-text: #dc2626;
   --chip-neutral-bg: #efede8;
@@ -88,12 +90,14 @@
 
   --ok: #3fb950;
   --warn: #e3b341;
+  --warn-strong: #f0883e;
   --err: #f85149;
 
   --chip-ok-bg: rgba(63, 185, 80, 0.12);
   --chip-ok-text: #56d364;
   --chip-warn-bg: rgba(227, 179, 65, 0.13);
   --chip-warn-text: #e3b341;
+  --chip-timeout-text: var(--warn-strong);
   --chip-err-bg: rgba(248, 81, 73, 0.13);
   --chip-err-text: #ff9c96;
   --chip-neutral-bg: #2a2a2a;
@@ -163,7 +167,6 @@ body,
 .tool-call,
 .approval,
 .composer,
-.todo-panel,
 .user,
 .btn {
   transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
@@ -191,7 +194,7 @@ body,
   overflow: hidden;
 }
 
-/* ---------- disclosure triangles (tool details, thinking, todo) ---------- */
+/* ---------- disclosure triangles (tool details, thinking) ---------- */
 
 summary {
   list-style: none;
@@ -208,8 +211,7 @@ summary::-webkit-details-marker {
 }
 
 .tool-detail summary::before,
-.thinking summary::before,
-.todo-panel > summary::before {
+.thinking summary::before {
   content: '';
   width: 6px;
   height: 6px;
@@ -222,8 +224,7 @@ summary::-webkit-details-marker {
 }
 
 .tool-detail[open] summary::before,
-.thinking[open] summary::before,
-.todo-panel[open] > summary::before {
+.thinking[open] summary::before {
   transform: rotate(45deg);
   margin-top: 2px;
 }
@@ -1290,113 +1291,6 @@ summary::-webkit-details-marker {
   margin-top: 12px;
 }
 
-/* ---------- todo ---------- */
-
-.todo-panel {
-  flex: none;
-  width: 100%;
-  max-width: none;
-  margin: 0;
-  border-top: 1px solid var(--border-soft);
-  background: transparent;
-  box-shadow: none;
-  padding: 12px 20px 10px;
-  font-size: 12.5px;
-}
-
-.todo-panel > summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  user-select: none;
-  color: var(--text-dim);
-}
-
-.todo-panel > summary::before {
-  margin-left: 0;
-}
-
-.todo-heading {
-  display: inline-flex;
-  align-items: center;
-  font-size: 12.5px;
-  font-weight: 500;
-  letter-spacing: 0;
-}
-
-.sidebar-tasks-empty {
-  padding: 14px 0 4px;
-  color: var(--text-dim);
-  font-size: 12px;
-}
-
-.todo-count {
-  margin-left: auto;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  background: var(--chip-neutral-bg);
-  border-radius: 999px;
-  padding: 0 8px;
-  line-height: 17px;
-}
-
-.todo-panel ul {
-  margin: 8px 0 2px;
-  padding: 0;
-  list-style: none;
-  max-height: 132px;
-  overflow-y: auto;
-}
-
-.todo-panel li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  padding: 3px 0;
-  line-height: 1.45;
-}
-
-.todo-panel li.completed {
-  color: var(--text-dim);
-}
-
-.todo-panel li.in_progress {
-  color: var(--warn);
-}
-
-.todo-icon {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1.5px solid var(--border);
-  border-radius: 50%;
-  box-sizing: border-box;
-}
-
-.todo-panel li.completed .todo-icon {
-  background: var(--ok);
-  border-color: var(--ok);
-}
-
-.todo-panel li.completed .todo-icon::after {
-  content: '';
-  width: 6px;
-  height: 3px;
-  border-left: 1.5px solid #fff;
-  border-bottom: 1.5px solid #fff;
-  transform: rotate(-45deg) translate(0.5px, -1px);
-}
-
-.todo-panel li.in_progress .todo-icon {
-  border-color: var(--warn);
-  border-top-color: transparent;
-  animation: spin 1.2s linear infinite;
-}
-
 /* ---------- composer ---------- */
 
 .composer {
@@ -1765,6 +1659,26 @@ summary::-webkit-details-marker {
 .user {
   margin: 4px 0 28px;
   box-shadow: none;
+}
+
+/* The badge marking a user bubble as a mid-run steer ("干预"), flipped to
+   its delivered spelling by the steer.delivered / queue.dispatched event. */
+.steer-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+  vertical-align: 1px;
+}
+
+.steer-badge.is-delivered {
+  color: var(--text);
+  border-color: var(--border);
 }
 
 .chat-empty {
@@ -2163,12 +2077,112 @@ summary::-webkit-details-marker {
   border-color: var(--border-soft);
 }
 
+.change-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.change-rollback {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.change-rollback:hover:not(:disabled) {
+  border-color: var(--border-strong, var(--border));
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.change-rollback:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.change-rollback.icon-only {
+  padding: 4px 5px;
+}
+
+.change-rollback.is-danger {
+  border-color: var(--err);
+  color: var(--chip-err-text);
+}
+
+.change-rollback-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.change-rollback-confirm.row {
+  margin: 0 10px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+
 .response-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   min-height: 36px;
   margin-top: 8px;
+}
+
+.restore-points {
+  margin: 10px 0 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-hover);
+}
+
+.restore-points > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.restore-point-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 10px 10px;
+}
+
+.restore-point {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.restore-point-label {
+  color: var(--text-dim);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .response-action {
@@ -2839,11 +2853,10 @@ summary::-webkit-details-marker {
 }
 
 
-/* Model, settings, and usage management views. */
+/* Model, settings, permissions, memory, and usage management views. */
 .sidebar-nav {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 3px;
+  display: flex;
+  gap: 2px;
   margin-bottom: 8px;
 }
 
@@ -2851,21 +2864,143 @@ summary::-webkit-details-marker {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
+  flex: 1 1 0;
   min-width: 0;
-  padding: 6px 4px;
+  padding: 6px 2px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--text-dim);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   cursor: pointer;
 }
 
 .sidebar-nav button:hover {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.sidebar-nav button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sidebar-nav button:disabled:hover {
+  background: transparent;
+  color: var(--text-dim);
+}
+
+/* Permission manager: entry/rule tables and the read-only sensitive view. */
+.perm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.perm-table th {
+  text-align: left;
+  padding: 4px 10px 8px 0;
+  color: var(--text-dim);
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.perm-table td {
+  padding: 7px 10px 7px 0;
+  border-top: 1px solid var(--border-soft);
+  vertical-align: top;
+}
+
+.perm-table code,
+.perm-glob-list code {
+  font-size: 12px;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--code-text);
+  word-break: break-all;
+}
+
+.perm-muted {
+  color: var(--text-dim);
+}
+
+.perm-row-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.effect-badge {
+  display: inline-block;
+  border-radius: 10px;
+  padding: 2px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.effect-badge.is-allow {
+  background: var(--chip-ok-bg);
+  color: var(--chip-ok-text);
+}
+
+.effect-badge.is-ask {
+  background: var(--chip-warn-bg);
+  color: var(--chip-warn-text);
+}
+
+.effect-badge.is-deny {
+  background: var(--chip-err-bg);
+  color: var(--chip-err-text);
+}
+
+.perm-dimension {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.perm-dimension-key {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.perm-hint {
+  margin: 8px 0 0;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.perm-glob-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.perm-glob-column h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.perm-glob-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .perm-glob-group {
+    grid-template-columns: 1fr;
+  }
 }
 
 .management-page {
@@ -2928,12 +3063,23 @@ summary::-webkit-details-marker {
 .panel-message.error {
   background: var(--chip-err-bg);
   color: var(--chip-err-text);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
 }
 
 .panel-loading {
   max-width: 960px;
   margin: 24px auto;
   color: var(--text-dim);
+}
+
+.memory-count-note {
+  max-width: 960px;
+  margin: 8px auto 0;
+  color: var(--text-dim);
+  font-size: 12px;
 }
 
 .panel-empty {
@@ -3453,6 +3599,35 @@ summary::-webkit-details-marker {
   opacity: 0.65;
 }
 
+/* The mid-run steer entry: shown only while a run is live, next to the
+   queue-or-send circle button. */
+.composer-steer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  flex: none;
+  padding: 0 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.composer-steer-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.composer-steer-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .stop-square {
   width: 10px;
   height: 10px;
@@ -3647,4 +3822,670 @@ summary::-webkit-details-marker {
 .composer .task-queue-item:hover > button,
 .composer .task-queue-item > button:focus-visible {
   opacity: 1;
+}
+
+/* A queue row the server stopped auto-dispatching over budget refusals:
+   the warn tint plus a badge say why the task waits without stealing
+   space from the row's text. */
+.composer .task-queue-item.is-blocked .task-queue-text {
+  color: var(--warn);
+}
+
+.queue-blocked-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--warn);
+  background: var(--accent-soft);
+}
+
+/* Background terminal tasks: monitoring panel and transcript rows.
+   Named with the task- prefix throughout so nothing collides with the
+   earlier sections of this file (the reference-style block near the
+   middle redefines several generic card classes; these rules come last
+   and only address task-specific selectors). */
+
+.task-panel {
+  margin: 0 16px 10px;
+  padding: 8px 10px 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-card);
+}
+
+.task-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.task-panel-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--chip-neutral-bg);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.task-row {
+  border-top: 1px solid var(--border-soft);
+  padding: 2px 0;
+}
+
+.task-row-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+}
+
+.task-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-row-main:hover,
+.task-row-main:focus-visible {
+  background: var(--bg-hover);
+}
+
+.task-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.task-dot.running {
+  background: var(--warn);
+  animation: blink 1s ease-in-out infinite;
+}
+
+.task-dot.exited {
+  background: var(--ok);
+}
+
+.task-dot.stopped {
+  background: var(--err);
+}
+
+.task-name {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 12px;
+}
+
+.task-last-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 11.5px;
+}
+
+.task-meta {
+  flex: none;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.task-chevron {
+  flex: none;
+  color: var(--text-dim);
+  transition: transform 140ms ease;
+}
+
+.task-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.task-stop-btn {
+  flex: none;
+  opacity: 0;
+}
+
+.task-row-line:hover .task-stop-btn,
+.task-stop-btn:focus-visible,
+.task-stop-btn:disabled {
+  opacity: 1;
+}
+
+.task-log-drawer {
+  margin: 2px 0 8px 20px;
+}
+
+.task-log {
+  max-height: 220px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--pre-bg);
+  color: var(--text);
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Transcript task rows reuse the tool-call card; the dot states map to
+   the task vocabulary (the generic dot only styles running/error). */
+
+.tool-call .tool-status-dot.done {
+  background: var(--ok);
+}
+
+.tool-call .tool-status-dot.stopped {
+  background: var(--err);
+}
+
+.tool-call .tool-status-dot.exited {
+  background: var(--ok);
+}
+
+.tool-call .tool-status-dot.orphaned {
+  background: var(--border-strong);
+}
+
+/* Subagent research cards: the dot maps the terminal vocabulary onto the
+   theme's status colors (green done, amber budget, orange timeout, red
+   error); running reuses the generic blinking dot. */
+
+.subagent-card .tool-status-dot.completed {
+  background: var(--ok);
+}
+
+.subagent-card .tool-status-dot.budget_stopped {
+  background: var(--warn);
+}
+
+.subagent-card .tool-status-dot.timeout {
+  background: var(--warn-strong);
+}
+
+.subagent-card .tool-status-dot.error {
+  background: var(--err);
+}
+
+.subagent-badge {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.subagent-badge.completed {
+  background: var(--chip-ok-bg);
+  color: var(--chip-ok-text);
+}
+
+.subagent-badge.budget_stopped {
+  background: var(--chip-warn-bg);
+  color: var(--chip-warn-text);
+}
+
+/* Timeout keeps its own orange, distinct from the amber budget badge,
+   but darkened in the light theme to clear WCAG AA for 11px text:
+   measured #c2410c on #fdf1e0 = 4.64:1 (was 3.19:1 with --warn-strong);
+   the dark theme's #f0883e on the chip background composited over the
+   page stays 5.03-5.71:1, so it keeps --warn-strong. */
+.subagent-badge.timeout {
+  background: var(--chip-warn-bg);
+  color: var(--chip-timeout-text);
+}
+
+.subagent-badge.error {
+  background: var(--chip-err-bg);
+  color: var(--chip-err-text);
+}
+
+.subagent-badge.running {
+  background: var(--chip-neutral-bg);
+  color: var(--text-dim);
+}
+
+.subagent-goal {
+  color: var(--text);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.subagent-facts {
+  color: var(--text-dim);
+  font-size: 12.5px;
+}
+
+.subagent-truncated {
+  margin-left: 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.subagent-conclusion {
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.subagent-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.subagent-file {
+  padding: 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--pre-bg);
+  color: var(--code-text);
+  font-size: 11.5px;
+}
+
+.subagent-file-more {
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.subagent-footnote {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+/* Spend budget: header chip, thread editor, usage rows, switch cards */
+
+.conversation-budget {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.thread-budget {
+  margin: 0 0 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  font-size: 12px;
+}
+
+.thread-budget > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  cursor: pointer;
+  color: var(--text-dim);
+  list-style: none;
+}
+
+.thread-budget > summary::-webkit-details-marker {
+  display: none;
+}
+
+.thread-budget-spend {
+  flex: none;
+  font-size: 11px;
+}
+
+.thread-budget-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 12px 12px;
+}
+
+.thread-budget-form .form-actions {
+  justify-content: flex-start;
+}
+
+.usage-row-model {
+  max-width: 140px;
+  overflow: hidden;
+  color: var(--text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-row-cost {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.system.model-switch {
+  margin: 8px 0 0;
+  padding: 2px 10px;
+  border: 1px dashed var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+/* Memory management view. */
+.memory-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 960px;
+  margin: 0 auto 12px;
+  flex-wrap: wrap;
+}
+
+.memory-scope-switch {
+  display: inline-flex;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.memory-scope-switch button {
+  padding: 5px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.memory-scope-switch button.active {
+  background: var(--bg-raised);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.memory-workspace-select {
+  max-width: 220px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.memory-filter {
+  flex: 1;
+  min-width: 160px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.memory-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.memory-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+
+.memory-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.memory-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.memory-item-head code {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.memory-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.memory-badge.is-sensitive {
+  border: 1px solid #b3443f;
+  color: #b3443f;
+}
+
+.memory-badge.is-expired {
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+}
+
+.memory-item-content {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.memory-item-times {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.memory-item-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.memory-purge-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+/* Thread-scoped worktree isolation: status panel (top of the chat, next
+   to the task panel), confirm rows, and the sidebar/composer badges.
+   Named with the worktree- prefix throughout, the same convention the
+   task- block above follows. */
+
+.worktree-panel {
+  margin: 0 16px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-card);
+}
+
+.worktree-panel-closed {
+  padding: 4px 10px;
+}
+
+.worktree-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 550;
+  flex-wrap: wrap;
+}
+
+.worktree-title {
+  color: var(--text-dim);
+}
+
+.worktree-branch {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--chip-neutral-bg);
+  color: var(--text);
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  font-size: 11px;
+}
+
+.worktree-meta {
+  color: var(--text-dim);
+  font-weight: 450;
+}
+
+.worktree-problem {
+  flex: 1 1 100%;
+  color: var(--err);
+  font-size: 12px;
+  font-weight: 450;
+  overflow-wrap: anywhere;
+}
+
+.worktree-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.worktree-dirty-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.worktree-dirty-toggle:hover,
+.worktree-dirty-toggle:focus-visible {
+  color: var(--text);
+}
+
+.worktree-dirty-toggle .flip {
+  transform: rotate(180deg);
+}
+
+.worktree-dirty-list {
+  margin: 0;
+  padding: 0 0 0 16px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.worktree-dirty-file {
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  overflow-wrap: anywhere;
+}
+
+.worktree-preview .diff {
+  margin: 0;
+}
+
+.worktree-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.worktree-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.worktree-confirm > span {
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+
+.worktree-discard-btn {
+  color: var(--err);
+}
+
+.composer-isolation {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-dim);
+  background: var(--chip-neutral-bg);
+  white-space: nowrap;
+}
+
+.thread-isolation-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  vertical-align: 2px;
+  color: var(--warn);
+  background: var(--accent-soft);
 }

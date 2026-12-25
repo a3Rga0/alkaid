@@ -1,8 +1,9 @@
 import type React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import type { ModelProfile, PermissionMode } from '../types/api'
-import type { TaskQueueItem } from '../types/queue'
-import { compactTokenCount, contextWindowForModel } from '../lib/contextUsage'
+import type { QueueItemView } from '../state/reducer'
+import { compactTokenCount, resolveContextWindow, type ContextUsage } from '../lib/contextUsage'
+import { acquireThreadSend, draftStillMatches, releaseThreadSend } from '../lib/composerSend'
 import { ArrowUpIcon, CheckIcon, ChevronIcon, CpuIcon, ListIcon, MinusIcon, PencilIcon, PlusIcon, ShieldIcon, SparkIcon, ZapIcon } from './icons'
 
 const MODES: { value: PermissionMode; label: string; desc: string }[] = [
@@ -19,31 +20,63 @@ const MODE_ICON: Record<PermissionMode, React.JSX.Element> = {
 
 export function Composer(props: {
   busy: boolean
+  /** The thread this composer edits; scopes the in-flight send lock. */
+  threadId: string
   canSend: boolean
   defaultMode: PermissionMode
   modelProfiles: ModelProfile[]
   activeProfileId: string | null
   model: string | null
-  contextTokens: number
-  queuedTasks: TaskQueueItem[]
+  contextUsage: ContextUsage
+  /** The context window the latest run reported at its start, if any. */
+  reportedWindow: number | null
+  queuedTasks: QueueItemView[]
+  /**
+   * The thread's live isolation binding, present only while a worktree
+   * is active. Pure display: the entry that creates, merges, or discards
+   * the isolation lives in the WorktreePanel, not here.
+   */
+  isolation?: { branch: string } | null
   onSend: (task: string, mode: PermissionMode, modelProfile?: string) => Promise<boolean>
+  /**
+   * The mid-run steer entry, present only while a run is live (the
+   * controller binds it to the active run). Absent when idle - there is
+   * nothing to steer.
+   */
+  onSteer?: (text: string) => Promise<boolean>
   onCancel: () => void
   onManageModels: () => void
   onRemoveQueued: (id: string) => void
   onClearQueue: () => void
 }): React.JSX.Element {
   const {
-    busy, canSend, defaultMode, modelProfiles, activeProfileId, model, contextTokens,
-    queuedTasks, onSend, onCancel, onManageModels, onRemoveQueued, onClearQueue,
+    busy, threadId, canSend, defaultMode, modelProfiles, activeProfileId, model, contextUsage,
+    reportedWindow, queuedTasks, isolation, onSend, onSteer, onCancel, onManageModels,
+    onRemoveQueued, onClearQueue,
   } = props
   const [text, setText] = useState('')
   const [mode, setMode] = useState<PermissionMode>(() => loadMode(defaultMode))
   const [modeOpen, setModeOpen] = useState(false)
   const [modelProfile, setModelProfile] = useState(loadModelProfile)
   const [modelOpen, setModelOpen] = useState(false)
+  // In-flight send lock scoped per thread: the ref blocks re-entry
+  // synchronously (two Enters can land before a re-render) and the state
+  // only drives the send button's disabled flag. A request still running on
+  // another thread neither disables sending here nor blocks a new send.
+  const [sendingThreadIds, setSendingThreadIds] = useState<ReadonlySet<string>>(() => new Set())
+  const sendingRef = useRef<Map<string, symbol>>(new Map())
+  const sending = sendingThreadIds.has(threadId)
+  // Snapshot of the current draft, compared when a request settles to tell
+  // whether the user typed something new since submitting.
+  const textRef = useRef('')
   const areaRef = useRef<HTMLTextAreaElement>(null)
   const modeRef = useRef<HTMLDivElement>(null)
   const modelRef = useRef<HTMLDivElement>(null)
+
+  const updateText = (value: string): void => {
+    textRef.current = value
+    setText(value)
+  }
 
   useEffect(() => {
     if (window.localStorage.getItem(MODE_KEY) === null) setMode(defaultMode)
@@ -113,11 +146,35 @@ export function Composer(props: {
   }, [modelOpen])
 
   const send = (): void => {
-    const task = text.trim()
+    const submitted = text
+    const task = submitted.trim()
     if (task === '' || (!canSend && !busy)) return
-    void onSend(task, mode, modelProfile || undefined).then((ok) => {
-      if (ok) {
-        setText('')
+    const token = acquireThreadSend(sendingRef.current, threadId)
+    if (token === null) return
+    setSendingThreadIds(new Set(sendingRef.current.keys()))
+    void onSend(task, mode, modelProfile || undefined)
+      .then((ok) => {
+        if (ok && draftStillMatches(textRef.current, submitted)) {
+          updateText('')
+          if (areaRef.current !== null) areaRef.current.style.height = 'auto'
+        }
+      })
+      .finally(() => {
+        if (releaseThreadSend(sendingRef.current, threadId, token)) {
+          setSendingThreadIds(new Set(sendingRef.current.keys()))
+        }
+      })
+  }
+
+  /** Queue the draft as a steer for the live run instead of a queued task. */
+  const steer = (): void => {
+    if (onSteer === undefined) return
+    const submitted = text
+    const task = submitted.trim()
+    if (task === '') return
+    void onSteer(task).then((ok) => {
+      if (ok && draftStillMatches(textRef.current, submitted)) {
+        updateText('')
         if (areaRef.current !== null) areaRef.current.style.height = 'auto'
       }
     })
@@ -127,13 +184,23 @@ export function Composer(props: {
   const selectedModel = modelProfiles.find((profile) => profile.id === modelProfile) ?? null
   const activeModel = modelProfiles.find((profile) => profile.id === activeProfileId) ?? null
   const contextModelName = selectedModel?.label ?? activeModel?.label ?? model ?? '默认模型'
-  const contextWindow = contextWindowForModel(selectedModel?.model ?? activeModel?.model ?? model)
-  const exactPercent = Math.min(100, (contextTokens / contextWindow.tokens) * 100)
+  const contextWindow = resolveContextWindow(
+    reportedWindow,
+    selectedModel ?? activeModel,
+    selectedModel?.model ?? activeModel?.model ?? model,
+  )
+  const exactPercent = Math.min(100, (contextUsage.tokens / contextWindow.tokens) * 100)
   const contextPercent = Math.min(100, Math.round(exactPercent))
   const percentLabel = exactPercent > 0 && exactPercent < 1 ? `${exactPercent.toFixed(1)}` : String(contextPercent)
   const circumference = 2 * Math.PI * 7
   const stopMode = busy && text.trim() === ''
-  const contextLabel = `已用上下文长度：${percentLabel}%（已用 ${compactTokenCount(contextTokens)}，共 ${compactTokenCount(contextWindow.tokens)}）`
+  const contextLabel = `已用上下文长度：${percentLabel}%（已用 ${compactTokenCount(contextUsage.tokens)}，共 ${compactTokenCount(contextWindow.tokens)}）`
+  const windowSourceLabels: Record<typeof contextWindow.source, string> = {
+    reported: '本次运行上报',
+    profile: '档案配置',
+    estimated: '按模型名估算',
+  }
+  const usageSourceLabel = contextUsage.source === 'usage' ? '模型上报（实测）' : '暂无实测'
 
   return (
     <div className="composer">
@@ -157,10 +224,15 @@ export function Composer(props: {
           </div>
           <div className="task-queue-items">
             {queuedTasks.map((item, index) => (
-              <div className="task-queue-item" key={item.id}>
+              <div
+                className={`task-queue-item${item.blocked ? ' is-blocked' : ''}`}
+                key={item.itemId}
+                title={item.blocked ? '预算受限：已多次因会话预算被拒，提升会话预算后自动继续，或移除此任务' : undefined}
+              >
                 <span className="queue-avatar" aria-hidden="true"><SparkIcon size={11} /></span>
                 <span className="task-queue-text" title={item.task}>{item.task}</span>
-                <button type="button" onClick={() => onRemoveQueued(item.id)} aria-label={`移除排队任务 ${index + 1}`} title="移除此任务">×</button>
+                {item.blocked && <span className="queue-blocked-badge">预算受限</span>}
+                <button type="button" onClick={() => onRemoveQueued(item.itemId)} aria-label={`移除排队任务 ${index + 1}`} title="移除此任务">×</button>
               </div>
             ))}
           </div>
@@ -170,9 +242,10 @@ export function Composer(props: {
         ref={areaRef}
         value={text}
         placeholder={busy ? '任务进行中…输入后发送可排队，清空输入可停止' : '输入任务，Enter 发送，Shift+Enter 换行'}
-        onChange={(event) => { setText(event.target.value); autoresize() }}
+        onChange={(event) => { updateText(event.target.value); autoresize() }}
         onKeyDown={(event) => {
           if (event.key === 'Escape' && busy) { event.preventDefault(); onCancel() }
+          else if (event.key === 'Enter' && event.ctrlKey && busy) { event.preventDefault(); steer() }
           else if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send() }
           else if (event.key === 'Tab' && event.shiftKey) { event.preventDefault(); cycleMode() }
         }}
@@ -256,6 +329,16 @@ export function Composer(props: {
               </div>
             )}
           </div>
+
+          {isolation != null && (
+            <span
+              className="composer-isolation"
+              title={`新任务将在隔离 worktree（分支 ${isolation.branch}）中执行，主工作区不受影响；在会话顶部的"任务隔离"面板中合并或清退。`}
+            >
+              <ShieldIcon size={12} />
+              任务隔离
+            </span>
+          )}
         </div>
         <div className="composer-actions">
           <div
@@ -280,16 +363,29 @@ export function Composer(props: {
             <span className="context-model-name" title={contextModelName}>{contextModelName}</span>
             <div className="context-tooltip" role="tooltip">
               <div>{contextLabel}</div>
-              <small>按最近一次模型调用用量估算{contextWindow.estimated ? '；当前模型窗口为估算值' : ''}</small>
+              <small>窗口来源：{windowSourceLabels[contextWindow.source]}；用量来源：{usageSourceLabel}</small>
             </div>
           </div>
+          {busy && onSteer !== undefined && (
+            <button
+              type="button"
+              className="composer-steer-btn"
+              disabled={!canSend || text.trim() === ''}
+              onClick={steer}
+              aria-label="插话（立即生效）"
+              title="插话：立即注入当前运行的任务，下一轮生效（Ctrl+Enter）"
+            >
+              <ZapIcon size={13} />
+              <span>插话</span>
+            </button>
+          )}
           <button
             type="button"
             className={`composer-circle-btn ${stopMode ? 'is-stop' : 'is-send'}`}
-            disabled={stopMode ? false : !canSend || text.trim() === ''}
+            disabled={stopMode ? false : !canSend || text.trim() === '' || sending}
             onClick={() => { if (stopMode) onCancel(); else send() }}
             aria-label={stopMode ? '停止当前任务' : busy ? '排队任务' : '发送任务'}
-            title={stopMode ? '停止当前任务（并清空排队任务）' : busy ? '加入排队任务' : '发送任务'}
+            title={stopMode ? '停止当前任务（并清空排队任务）' : busy ? '加入排队任务（Ctrl+Enter 插话立即生效）' : '发送任务'}
           >
             {stopMode ? <span className="stop-square" aria-hidden="true" /> : <ArrowUpIcon size={17} />}
           </button>

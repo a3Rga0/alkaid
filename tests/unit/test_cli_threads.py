@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from alkaid.agent.run_once import run_task
 from alkaid.cli import app
 from alkaid.permissions.policy import PermissionPolicy
-from alkaid.runtime.storage import ThreadRegistry
+from alkaid.runtime.storage import TaskQueueStore, ThreadRegistry
 
 
 class _FakeBound(FakeMessagesListChatModel):
@@ -71,7 +71,8 @@ def test_list_on_an_empty_database_says_so(tmp_path: Path):
 
 def test_remove_cleans_registry_journal_and_checkpoints(tmp_path: Path):
     """A real run seeds all three stores; the command must clear each of
-    them for that thread."""
+    them for that thread - plus the queued rows and snapshot captures a
+    recreated thread id must not inherit."""
     db_path = tmp_path / "cli.db"
     db = str(db_path)
     ws = tmp_path / "ws"
@@ -86,6 +87,11 @@ def test_remove_cleans_registry_journal_and_checkpoints(tmp_path: Path):
             db_path=db,
         )
     )
+    queue = TaskQueueStore(db)
+    try:
+        queue.enqueue("t1", "waiting task", kind="after_run")
+    finally:
+        queue.close()
     conn = sqlite3.connect(db)
     try:
         assert conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 1
@@ -97,6 +103,12 @@ def test_remove_cleans_registry_journal_and_checkpoints(tmp_path: Path):
         ).fetchone()[0] > 0
         assert conn.execute(
             "SELECT COUNT(*) FROM writes WHERE thread_id='t1'"
+        ).fetchone()[0] > 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM thread_queue WHERE thread_id='t1'"
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE thread_id='t1'"
         ).fetchone()[0] > 0
     finally:
         conn.close()
@@ -116,6 +128,14 @@ def test_remove_cleans_registry_journal_and_checkpoints(tmp_path: Path):
         ).fetchone()[0] == 0
         assert conn.execute(
             "SELECT COUNT(*) FROM writes WHERE thread_id='t1'"
+        ).fetchone()[0] == 0
+        # the cascade the server-side removal runs: no ghost queue rows a
+        # startup scan would resurrect, no foreign snapshot history
+        assert conn.execute(
+            "SELECT COUNT(*) FROM thread_queue WHERE thread_id='t1'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE thread_id='t1'"
         ).fetchone()[0] == 0
     finally:
         conn.close()

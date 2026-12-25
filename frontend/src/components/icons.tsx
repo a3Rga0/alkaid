@@ -287,3 +287,12 @@ export function CopyIcon(props: IconProps): React.JSX.Element {
     </Svg>
   )
 }
+
+export function UndoIcon(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M4 9h9.5a5.5 5.5 0 1 1 0 11H7" />
+      <path d="M8 5 4 9l4 4" />
+    </Svg>
+  )
+}

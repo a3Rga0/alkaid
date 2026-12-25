@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from langchain_core.messages import AIMessage
+
 from alkaid.agent.events import EventStore, RunCompleted
 from alkaid.agent.runner import RunRunner
 from alkaid.server.app import create_app
-from tests.graph.test_server_api import _client
+from tests.graph.test_server_api import _client, _wait_terminal
+from fakes import FakeToolCallingModel
 
 
 async def test_record_cancelled_heals_half_finished_bookkeeping(tmp_path: Path):
@@ -16,7 +19,7 @@ async def test_record_cancelled_heals_half_finished_bookkeeping(tmp_path: Path):
     try:
         runner._store.create_run("r-heal", "t-heal", "x")  # noqa: SLF001 - test seam
         runner._set_outcome("r-heal", {"run_id": "r-heal", "thread_id": "t-heal"})  # noqa: SLF001
-        runner._record_cancelled("r-heal", "t-heal", "cancelled")  # noqa: SLF001
+        await runner._record_cancelled("r-heal", "t-heal", "cancelled")  # noqa: SLF001
         assert runner.run_row("r-heal")["status"] == "cancelled"
         events = runner._store.events_for_run("r-heal")  # noqa: SLF001
         assert any(e["type"] == "run.cancelled" for e in events)
@@ -182,7 +185,7 @@ async def test_run_detail_active_and_cancel_survives_recorder_failure(
 
         # A failing fallback recorder (the lock scenario) must not fail
         # the cancel request itself.
-        def boom(run_id, thread_id, reason):
+        async def boom(run_id, thread_id, reason):
             raise RuntimeError("database is locked")
 
         app.state.runner._record_cancelled = boom  # noqa: SLF001 - test seam
@@ -280,6 +283,169 @@ async def test_model_profiles_crud_activation_and_run_resolution(
         assert (await client.get("/api/models")).json()["active"] is None
         unknown = await client.delete("/api/models/deepseek-v3")
         assert unknown.status_code == 404
+    finally:
+        await client.aclose()
+        await manager.__aexit__(None, None, None)
+
+
+async def test_profile_context_fields_crud(tmp_path: Path, monkeypatch):
+    """The context-limit fields roundtrip through the profile API: values
+    come back as stored, omitted PUT fields keep the old values, and the
+    out-of-range or conflicting combinations answer 422."""
+    app = create_app(db_path=tmp_path / "ctxfields.db", workspace=str(tmp_path))
+    monkeypatch.setattr(
+        "alkaid.server.app.build_chat_model",
+        lambda settings=None: FakeToolCallingModel(responses=[AIMessage(content="ok")]),
+    )
+    manager, client = await _client(app)
+    try:
+        made = await client.post("/api/models", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "context_window": 1_048_576, "max_output_tokens": 8_192,
+            "compaction_ratio": 0.8,
+        })
+        assert made.status_code == 201
+        profile = made.json()["model"]
+        assert profile["context_window"] == 1_048_576
+        assert profile["max_output_tokens"] == 8_192
+        assert profile["compaction_ratio"] == 0.8
+
+        listed = (await client.get("/api/models")).json()["models"]
+        assert listed[0]["context_window"] == 1_048_576
+
+        # PUT omitting the three fields keeps the stored values.
+        updated = await client.put(f"/api/models/{profile['id']}", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        })
+        assert updated.status_code == 200
+        body = updated.json()["model"]
+        assert body["context_window"] == 1_048_576
+        assert body["max_output_tokens"] == 8_192
+        assert body["compaction_ratio"] == 0.8
+
+        # A plain PUT retunes one field; the two omitted stay kept.
+        retuned = await client.put(f"/api/models/{profile['id']}", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "context_window": 200_000,
+        })
+        assert retuned.status_code == 200
+        assert retuned.json()["model"]["context_window"] == 200_000
+
+        bad_ratio = await client.post("/api/models", json={
+            "label": "x", "model": "m", "base_url": "https://x/v1",
+            "compaction_ratio": 1.5,
+        })
+        assert bad_ratio.status_code == 422
+
+        bad_window = await client.post("/api/models", json={
+            "label": "x", "model": "m", "base_url": "https://x/v1",
+            "context_window": -5,
+        })
+        assert bad_window.status_code == 422
+
+        fractional_window = await client.post("/api/models", json={
+            "label": "x", "model": "m", "base_url": "https://x/v1",
+            "context_window": 1.5,
+        })
+        assert fractional_window.status_code == 422
+
+        small_output = await client.post("/api/models", json={
+            "label": "x", "model": "m", "base_url": "https://x/v1",
+            "max_output_tokens": 10,
+        })
+        assert small_output.status_code == 422
+
+        # max_tokens set through both channels at once is a refusal, not a
+        # silent resolution.
+        clash = await client.post("/api/models", json={
+            "label": "x", "model": "m", "base_url": "https://x/v1",
+            "extra_body": {"max_tokens": 512}, "max_output_tokens": 4_096,
+        })
+        assert clash.status_code == 422
+
+        # The keep-old fill can itself assemble the clash: a stored output
+        # cap plus a new extra_body max_tokens.
+        kept_clash = await client.put(f"/api/models/{profile['id']}", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "extra_body": {"max_tokens": 512},
+        })
+        assert kept_clash.status_code == 422
+
+        # Validation runs again after omitted fields inherit stored values.
+        kept_window_clash = await client.put(f"/api/models/{profile['id']}", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "context_window": 4096,
+        })
+        assert kept_window_clash.status_code == 422
+        direct_window_clash = await client.post("/api/models", json={
+            "label": "bad limits", "model": "m", "base_url": "https://x/v1",
+            "context_window": 4096, "max_output_tokens": 4096,
+        })
+        assert direct_window_clash.status_code == 422
+
+        # The test endpoint translates the object to Settings' JSON field;
+        # malformed shapes are request errors rather than an internal 500.
+        tested = await client.post("/api/models/test", json={
+            "model": "m", "base_url": "https://x/v1",
+            "extra_body": {"thinking": {"type": "disabled"}},
+        })
+        assert tested.status_code == 200
+        bad_extra_body = await client.post("/api/models/test", json={
+            "model": "m", "base_url": "https://x/v1", "extra_body": [],
+        })
+        assert bad_extra_body.status_code == 422
+    finally:
+        await client.aclose()
+        await manager.__aexit__(None, None, None)
+
+
+async def test_run_started_carries_context_window(tmp_path: Path, monkeypatch):
+    """The start event reports the window the run's compaction is sized
+    against: the profile's value when one resolves, null otherwise."""
+    app = create_app(db_path=tmp_path / "ctxwindow.db", workspace=str(tmp_path))
+    monkeypatch.setattr(
+        "alkaid.server.app.build_chat_model",
+        lambda settings=None: FakeToolCallingModel(responses=[AIMessage(content="ok")]),
+    )
+    manager, client = await _client(app)
+    try:
+        made = await client.post("/api/models", json={
+            "label": "GLM long context", "model": "glm-5.3",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "context_window": 1_048_576,
+        })
+        assert made.status_code == 201
+        profile_id = made.json()["model"]["id"]
+        activated = await client.post(f"/api/models/{profile_id}/activate")
+        assert activated.status_code == 200
+
+        started = await client.post(
+            "/api/threads/t-ctx/runs", json={"task": "hi"}
+        )
+        assert started.status_code == 201
+        run_id = started.json()["run_id"]
+        await _wait_terminal(client, "t-ctx", run_id)
+        events = (await client.get("/api/threads/t-ctx/events")).json()["events"]
+        first = next(e for e in events if e["type"] == "run.started")
+        assert first["context_window"] == 1_048_576
+
+        # Without a profile in the chain the field is null (the fixed
+        # compaction defaults are in force).
+        await client.delete(f"/api/models/{profile_id}")
+        plain = await client.post(
+            "/api/threads/t-ctx-plain/runs", json={"task": "hi"}
+        )
+        assert plain.status_code == 201
+        run_id = plain.json()["run_id"]
+        await _wait_terminal(client, "t-ctx-plain", run_id)
+        events = (await client.get("/api/threads/t-ctx-plain/events")).json()["events"]
+        first = next(e for e in events if e["type"] == "run.started")
+        assert first["context_window"] is None
     finally:
         await client.aclose()
         await manager.__aexit__(None, None, None)

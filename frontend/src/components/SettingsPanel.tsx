@@ -1,6 +1,7 @@
 import type React from 'react'
 import { useEffect, useState } from 'react'
 import type { AppSettingsResponse, AppSettingsUpdate, PermissionMode } from '../types/api'
+import { parseBudgetForm } from '../lib/budget'
 import { FolderIcon } from './icons'
 
 export function SettingsPanel(props: {
@@ -14,6 +15,8 @@ export function SettingsPanel(props: {
   const { data, onClose, onSave, onRefresh, onPickFolder, onOpenModels } = props
   const [mode, setMode] = useState<PermissionMode>('default')
   const [workspace, setWorkspace] = useState('')
+  const [budgetTokens, setBudgetTokens] = useState('')
+  const [budgetCost, setBudgetCost] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -22,6 +25,16 @@ export function SettingsPanel(props: {
     if (data === null) return
     setMode(data.settings.permission_mode)
     setWorkspace(data.settings.workspace)
+    setBudgetTokens(
+      data.settings.budget?.max_total_tokens != null
+        ? String(data.settings.budget.max_total_tokens)
+        : '',
+    )
+    setBudgetCost(
+      data.settings.budget?.max_cost_usd != null
+        ? String(data.settings.budget.max_cost_usd)
+        : '',
+    )
   }, [data])
 
   useEffect(() => { void onRefresh().catch(() => undefined) }, [onRefresh])
@@ -30,7 +43,15 @@ export function SettingsPanel(props: {
     event.preventDefault()
     setBusy(true); setMessage(null); setError(null)
     try {
-      await onSave({ permission_mode: mode, workspace: workspace.trim() })
+      const budget = parseBudgetForm(budgetTokens, budgetCost)
+      await onSave({
+        permission_mode: mode,
+        workspace: workspace.trim(),
+        budget:
+          budget.max_total_tokens === null && budget.max_cost_usd === null
+            ? null
+            : budget,
+      })
       setMessage('设置已保存，对之后创建的新任务或新会话生效。')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -90,6 +111,33 @@ export function SettingsPanel(props: {
               </div>
             </div>
             <p className="settings-description">只影响之后新建且未指定项目目录的会话，旧会话绑定不变。</p>
+          </section>
+
+          <section className="settings-section">
+            <h2>全局默认预算</h2>
+            <div className="form-grid">
+              <label className="settings-field">
+                <span>Token 上限（可选）</span>
+                <input
+                  value={budgetTokens}
+                  onChange={(e) => setBudgetTokens(e.target.value)}
+                  placeholder="例如 200000"
+                  inputMode="numeric"
+                />
+              </label>
+              <label className="settings-field">
+                <span>费用上限（美元，可选）</span>
+                <input
+                  value={budgetCost}
+                  onChange={(e) => setBudgetCost(e.target.value)}
+                  placeholder="例如 5"
+                  inputMode="decimal"
+                />
+              </label>
+            </div>
+            <p className="settings-description">
+              未单独设置预算的会话沿用这里的上限；会话自己的预算（会话页顶部）优先。两项都留空＝不限制。
+            </p>
           </section>
 
           <div className="settings-meta">

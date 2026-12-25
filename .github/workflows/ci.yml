@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      # The lockfile is the dependency authority: a pyproject edit that
+      # was never locked must fail here instead of resolving afresh.
+      - name: The lockfile must match pyproject
+        run: uv lock --check
+      - name: Sync the locked environment
+        run: uv sync --frozen
+      # A few unit tests build a real chat model, which needs a provider key
+      # to exist. CI never talks to a provider: the key is a placeholder and
+      # .env is gitignored.
+      - name: Provide a placeholder provider key
+        shell: bash
+        run: echo "ALKAI_API_KEY=ci-placeholder-key" > .env
+      # The dev group pins ruff, so the linter has exactly one source.
+      - name: Lint
+        run: uv run --frozen ruff check .
+      - name: Tests
+        run: uv run pytest -q -m "not slow"
+      # Informational until the existing error baseline is worked down; a
+      # red build here must not block a green test run.
+      - name: Types
+        continue-on-error: true
+        run: uv run basedpyright alkaid
+
+  frontend:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+      - name: Typecheck
+        working-directory: frontend
+        run: npm run typecheck
+      - name: Tests
+        working-directory: frontend
+        run: npm run test
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+  package:
+    # The build hook omits frontend/dist when it is missing, so a wheel
+    # built without the SPA would install a server with no UI. This job is
+    # what keeps a release honest.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Build the wheel
+        run: uv build --wheel
+      - name: The wheel must carry the built SPA
+        shell: bash
+        run: |
+          uv run --frozen python - <<'PY'
+          import glob, sys, zipfile
+          wheels = glob.glob('dist/*.whl')
+          if len(wheels) != 1:
+              sys.exit('expected exactly one wheel, found %r' % (wheels,))
+          names = zipfile.ZipFile(wheels[0]).namelist()
+          if 'alkaid/_frontend/index.html' not in names:
+              sys.exit('the wheel does not carry the built frontend')
+          print('wheel carries alkaid/_frontend/index.html')
+          PY

@@ -1,8 +1,13 @@
 import type React from 'react'
+import { memo } from 'react'
 import type { DiffInfo } from '../state/reducer'
 
-/** Unified-diff renderer: +/- lines tinted, hunk headers muted. */
-export function DiffView({ change }: { change: DiffInfo }): React.JSX.Element {
+/**
+ * Unified-diff renderer: +/- lines tinted, hunk headers muted. Memoized on
+ * the change object, whose reference stays stable across transcript-context
+ * rebuilds (see lib/transcriptContext) - historical diffs sit out streaming.
+ */
+export const DiffView = memo(function DiffView({ change }: { change: DiffInfo }): React.JSX.Element {
   const lines = (change.diff ?? '').split('\n')
   return (
     <div className="diff">
@@ -33,4 +38,4 @@ export function DiffView({ change }: { change: DiffInfo }): React.JSX.Element {
       )}
     </div>
   )
-}
+})

@@ -1,52 +1,45 @@
 import type React from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import { isRunActive } from '../state/reducer'
 import type {
   AssistantItem,
-  DiffInfo,
   RunView,
+  TaskItem,
+  TaskView,
   ThreadViewState,
   ToolItem,
   TranscriptItem,
 } from '../state/reducer'
+import { getTranscriptContext } from '../lib/transcriptContext'
 import { AssistantMessage } from './AssistantMessage'
 import { ToolCallItem } from './ToolCallItem'
 import { ApprovalCard } from './ApprovalCard'
+import { SubagentCard } from './SubagentCard'
 import { DiffView } from './DiffView'
-import { ChevronIcon, SparkIcon } from './icons'
-import type { ApprovalDecision } from '../types/api'
-
-function getTranscriptContext(state: ThreadViewState) {
-  const messageRuns = new Map<string, string>()
-  const finalMessages = new Map<string, string>()
-  const changes = new Map<string, Map<string, DiffInfo>>()
-  let currentRun: string | null = null
-
-  for (const item of state.transcript) {
-    if (item.kind === 'user') currentRun = item.runId
-    if (item.kind === 'assistant' && currentRun !== null) {
-      messageRuns.set(item.key, currentRun)
-      finalMessages.set(currentRun, item.key)
-    }
-  }
-  for (const event of state.events) {
-    if (event.type !== 'file.changed') continue
-    const files = changes.get(event.run_id) ?? new Map<string, DiffInfo>()
-    files.set(event.path, {
-      path: event.path,
-      action: event.action,
-      diff: event.diff,
-      truncated: event.diff_truncated,
-    })
-    changes.set(event.run_id, files)
-  }
-  return { messageRuns, finalMessages, changes }
-}
+import { ThreadBudget } from './ThreadBudget'
+import { ChevronIcon, SparkIcon, TerminalIcon, UndoIcon } from './icons'
+import type { ApprovalDecision, Budget, SnapshotRecord, ThreadBudgetResponse } from '../types/api'
 
 function isCommand(tool: ToolItem, state: ThreadViewState): boolean {
   const name = state.toolCalls[tool.toolCallId]?.name.toLowerCase() ?? ''
   return name.includes('command') || name.includes('bash') || name.includes('shell')
+}
+
+/** The backend's stable switch reasons, in the language of the UI. */
+function switchReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'rate_limited':
+      return '限流'
+    case 'quota_exhausted':
+      return '额度不足'
+    case 'connection':
+      return '连接异常'
+    case 'server_error':
+      return '服务端错误'
+    default:
+      return reason
+  }
 }
 
 function groupLabel(tools: ToolItem[], state: ThreadViewState): string {
@@ -70,11 +63,61 @@ function workDuration(run: RunView | null): string {
   return minutes > 0 ? `工作了 ${minutes} 分钟 ${rest} 秒` : `工作了 ${rest} 秒`
 }
 
-/** Approvals and reasoning-only chunks belong to the surrounding tool group. */
+/** Approvals, task cards, subagent cards, and reasoning-only chunks belong
+ *  to the tool group. */
 function canContinueToolGroup(item: TranscriptItem | undefined): boolean {
   if (item === undefined) return false
   return item.kind === 'tool' || item.kind === 'approval' || item.kind === 'file-change' ||
+    item.kind === 'task' || item.kind === 'subagent' ||
     (item.kind === 'assistant' && item.text === '' && item.thinking !== '')
+}
+
+/** One background terminal task as a transcript row (a ToolCallItem shape). */
+function TaskActivityRow({ task, item }: { task: TaskView | undefined; item: TaskItem }): React.JSX.Element {
+  // `||`, not `??`: an unnamed task can carry an empty command string, and
+  // the nullish chain would then show '' instead of falling back to the id.
+  const label = task?.name || task?.command || item.taskId
+  const status = item.end ?? task?.status ?? 'running'
+  const state = item.end === 'exited'
+    ? `已退出（代码 ${task?.exitCode ?? '?'}）`
+    : item.end === 'stopped'
+      ? '已停止'
+      : status === 'orphaned'
+        ? '已失联（服务重启前的进程）'
+        : '运行中'
+  return (
+    <details className={`tool-call task-activity ${status}`}>
+      <summary>
+        <span className="tool-glyph"><TerminalIcon size={15} /></span>
+        <span className="tool-name">后台任务</span>
+        <span className="tool-divider" aria-hidden="true" />
+        <span className="tool-summary" title={task?.command ?? ''}>{label}</span>
+        <span className={`tool-status-dot ${status === 'running' ? 'running' : item.end === 'stopped' ? 'stopped' : 'done'}`} />
+        <ChevronIcon size={12} className="tool-chevron" />
+      </summary>
+      <div className="tool-body">
+        <div className="tool-section">
+          <div className="tool-section-title">后台任务</div>
+          <pre>
+            {JSON.stringify(
+              {
+                task_id: item.taskId,
+                name: task?.name ?? null,
+                command: task?.command ?? '',
+                pid: task?.pid ?? null,
+                status,
+                exit_code: task?.exitCode ?? null,
+                duration_s: task?.durationS ?? null,
+                state,
+              },
+              null,
+              2,
+            )}
+          </pre>
+        </div>
+      </div>
+    </details>
+  )
 }
 
 function RunProcess({ run, children }: { run: RunView | null; children: React.ReactNode }): React.JSX.Element {
@@ -119,15 +162,107 @@ function RunProcess({ run, children }: { run: RunView | null; children: React.Re
   )
 }
 
+/**
+ * The pre-restore snapshots of this thread, newest first: rolling back is
+ * itself reversible by restoring one of these. They belong to no run
+ * (run_id is null) and emit no events, so the REST index is their only
+ * source; a truncated one cannot serve a full rollback and stays disabled.
+ */
+function RestorePoints({
+  rows,
+  busy,
+  onRestore,
+}: {
+  rows: SnapshotRecord[]
+  busy: boolean
+  onRestore?: (snapshotId: string, paths?: string[]) => void
+}): React.JSX.Element | null {
+  const [confirming, setConfirming] = useState<string | null>(null)
+  if (rows.length === 0) return null
+  return (
+    <details className="restore-points">
+      <summary>
+        <span>恢复点（历次回滚前的自动快照）</span>
+        <ChevronIcon size={11} className="restore-chevron" />
+      </summary>
+      <div className="restore-point-list">
+        {rows.map((row) => {
+          const when = new Date(row.created_at * 1000).toLocaleString()
+          const disabled = busy || onRestore === undefined || !row.restorable
+          const title = row.restorable
+            ? `回滚到 ${when} 回滚前的状态（回滚前会再自动保存快照，可撤销）`
+            : '该快照不完整（超出大小预算），无法整树回滚'
+          return (
+            <div className="restore-point" key={row.snapshot_id}>
+              <span className="restore-point-label" title={row.snapshot_id}>
+                {when} · {row.file_count} 个文件
+              </span>
+              {confirming === row.snapshot_id ? (
+                <span className="change-rollback-confirm">
+                  <span>确认回滚到该恢复点？</span>
+                  <button
+                    className="change-rollback is-danger"
+                    disabled={busy}
+                    onClick={() => {
+                      setConfirming(null)
+                      onRestore?.(row.snapshot_id)
+                    }}
+                  >
+                    确认回滚
+                  </button>
+                  <button className="change-rollback" onClick={() => setConfirming(null)}>
+                    取消
+                  </button>
+                </span>
+              ) : (
+                <button
+                  className="change-rollback"
+                  disabled={disabled}
+                  title={title}
+                  onClick={() => setConfirming(row.snapshot_id)}
+                >
+                  <UndoIcon size={13} />
+                  <span>回滚到此</span>
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </details>
+  )
+}
+
 /** Each run has a collapsible process; its final response remains visible. */
 export function ChatView(props: {
   state: ThreadViewState
   onSubmitApproval: (decisions: ApprovalDecision[]) => void
+  onRestoreSnapshot?: (snapshotId: string, paths?: string[]) => void
+  restoreBusy?: boolean
+  /** The thread's budget view and editor entry (omitted = no panel). */
+  budget?: ThreadBudgetResponse | null
+  budgetBusy?: boolean
+  onSaveBudget?: (budget: Budget) => Promise<void>
+  onClearBudget?: () => Promise<void>
 }): React.JSX.Element {
-  const { state, onSubmitApproval } = props
+  const {
+    state,
+    onSubmitApproval,
+    onRestoreSnapshot,
+    restoreBusy = false,
+    budget = null,
+    budgetBusy = false,
+    onSaveBudget,
+    onClearBudget,
+  } = props
   const scrollRef = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
-  const context = getTranscriptContext(state)
+  // 只依赖 getTranscriptContext 实际读取的四个切片：无关的 store 更新
+  // （banner、连接状态、队列 REST 拉取等）不重建索引，下游 memo 才能生效。
+  const context = useMemo(
+    () => getTranscriptContext(state),
+    [state.transcript, state.events, state.snapshots, state.runs],
+  )
   const textOnlyMessages = new Set<string>()
 
   useEffect(() => {
@@ -155,7 +290,10 @@ export function ChatView(props: {
         key={item.key}
         item={shownItem}
         isFinal={isFinal}
-        changes={isFinal && runId !== null ? [...(context.changes.get(runId)?.values() ?? [])] : []}
+        context={context}
+        runId={runId}
+        onRestoreSnapshot={onRestoreSnapshot}
+        restoreBusy={restoreBusy}
       />
     )
   }
@@ -187,7 +325,19 @@ export function ChatView(props: {
     if (item.kind === 'user') {
       flushRun()
       currentRun = item.runId
-      blocks.push(<div key={item.key} className="user"><Markdown>{item.text}</Markdown></div>)
+      blocks.push(
+        <div key={item.key} className="user">
+          {item.steer !== undefined && (
+            <span
+              className={`steer-badge${item.steer.delivered ? ' is-delivered' : ''}`}
+              title={item.steer.delivered ? '插话已注入当前任务' : '插话排队中：当前任务的下一轮生效'}
+            >
+              {item.steer.delivered ? '已生效' : '干预'}
+            </span>
+          )}
+          <Markdown>{item.text}</Markdown>
+        </div>,
+      )
       index += 1
       continue
     }
@@ -227,6 +377,10 @@ export function ChatView(props: {
             return renderAssistant(activity, true)
           case 'file-change':
             return <div className="group-file-change" key={activity.key}><DiffView change={activity.change} /></div>
+          case 'task':
+            return <TaskActivityRow key={activity.key} task={state.tasks[activity.taskId]} item={activity} />
+          case 'subagent':
+            return <SubagentCard key={activity.key} view={state.subagents[activity.subagentId]} />
           default:
             return null
         }
@@ -249,6 +403,13 @@ export function ChatView(props: {
 
     index += 1
     switch (item.kind) {
+      case 'model-switch':
+        emitActivity(
+          <div key={item.key} className="system info model-switch" title={`原因：${item.reason}`}>
+            模型切换：从 {item.from} 切换到 {item.to}（{switchReasonLabel(item.reason)}）
+          </div>,
+        )
+        break
       case 'assistant':
         if (isFinalAssistant(item) && currentRun !== null) {
           flushRun(true)
@@ -271,6 +432,12 @@ export function ChatView(props: {
       case 'file-change':
         emitActivity(<div className="activity-tool" key={item.key}><DiffView change={item.change} /></div>)
         break
+      case 'task':
+        emitActivity(<TaskActivityRow key={item.key} task={state.tasks[item.taskId]} item={item} />)
+        break
+      case 'subagent':
+        emitActivity(<SubagentCard key={item.key} view={state.subagents[item.subagentId]} />)
+        break
       case 'system':
         emitActivity(<div key={item.key} className={`system ${item.tone}`}>{item.text}</div>)
         break
@@ -289,7 +456,15 @@ export function ChatView(props: {
       }}
     >
       <div className="chat-inner">
+        {onSaveBudget !== undefined && onClearBudget !== undefined && (
+          <ThreadBudget data={budget} busy={budgetBusy} onSave={onSaveBudget} onClear={onClearBudget} />
+        )}
         {blocks}
+        <RestorePoints
+          rows={state.snapshots.filter((row) => row.reason === 'pre_restore')}
+          busy={restoreBusy}
+          onRestore={onRestoreSnapshot}
+        />
         {state.transcript.length === 0 && (
           <div className="chat-empty">
             <h2>开始一个新任务</h2>

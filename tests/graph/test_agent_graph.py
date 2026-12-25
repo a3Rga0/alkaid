@@ -9,12 +9,15 @@ permissive one - the tests inject whichever policy the scenario exercises.
 import json
 import logging
 import os
+import sys
 import uuid
 from pathlib import Path
 
 import aiosqlite
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+from pydantic import SecretStr
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END
@@ -1071,3 +1074,339 @@ async def test_replayed_unfinished_call_is_refused_as_uncertain(
     finally:
         await saver.conn.close()
         ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# steering: the model node drains the inbox at the superstep boundary
+# ---------------------------------------------------------------------------
+
+
+class _OnceSteerInbox:
+    """Drain double that hands its items out on the first ask only."""
+
+    def __init__(self, *items: tuple[str, str]):
+        self._items = [{"item_id": item_id, "task": task} for item_id, task in items]
+        self.exhausted = False
+        self.delivered_count = 0
+
+    async def pending(self, known_ids: set[str]) -> list[dict]:
+        take, self._items = self._items, []
+        self.delivered_count += len(take)
+        return take
+
+
+class _AlwaysSteerInbox:
+    """Drain double that re-offers its item every turn, ignoring what the
+    state already holds - the worst case a real inbox defends against."""
+
+    def __init__(self, item_id: str, task: str):
+        self._item = {"item_id": item_id, "task": task}
+        self.exhausted = False
+        self.delivered_count = 1
+
+    async def pending(self, known_ids: set[str]) -> list[dict]:
+        return [self._item]
+
+
+class _CappedSteerInbox:
+    """Drain double whose delivery ceiling is already spent: items wait,
+    nothing is deliverable, the run must stop itself."""
+
+    def __init__(self):
+        self.exhausted = True
+        self.delivered_count = 16
+
+    async def pending(self, known_ids: set[str]) -> list[dict]:
+        return []
+
+
+async def test_call_model_drains_steer_inbox_into_prompt_and_state(workspace: Path):
+    """A drained steer rides the prompt tail as a user instruction, lands
+    in state under its stable id, and re-arms the tool-round budget."""
+    seen_prompts: list[list] = []
+
+    class RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_prompts.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    graph = build_agent(
+        RecordingModel(responses=[AIMessage("OK")]),
+        workspace,
+        steer_inbox=_OnceSteerInbox(("x1", "focus on the tests")),
+    )
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")], "tool_rounds": 5},
+        {
+            "recursion_limit": RECURSION_LIMIT,
+            "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"},
+        },
+    )
+    # the steer text is the last thing the model sees, after the history
+    assert seen_prompts[0][-1].content == "focus on the tests"
+    assert isinstance(seen_prompts[0][-2], HumanMessage)
+    assert seen_prompts[0][-2].content == "go"
+    # the update wrote the steer message before the response, under the id
+    assert len(result["messages"]) == 3
+    assert result["messages"][1].id == "steer-x1"
+    assert result["messages"][1].content == "focus on the tests"
+    assert isinstance(result["messages"][2], AIMessage)
+    assert result["tool_rounds"] == 0
+
+
+async def test_steer_replay_offers_no_duplicate(workspace: Path):
+    """A drain that re-offers its item across two model turns of one run
+    still leaves exactly one steer message: the add_messages reducer
+    merges by id, which is what keeps superstep replays single-copy."""
+    inbox = _AlwaysSteerInbox("1", "keep going")
+    graph = build_agent(
+        FakeToolCallingModel(
+            responses=[
+                AIMessage("", tool_calls=[_call("c1", path="README.md")]),
+                AIMessage("done"),
+            ]
+        ),
+        workspace,
+        steer_inbox=inbox,
+    )
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")]},
+        {
+            "recursion_limit": RECURSION_LIMIT,
+            "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"},
+        },
+    )
+    steered = [m for m in result["messages"] if getattr(m, "id", None) == "steer-1"]
+    assert len(steered) == 1
+    assert steered[0].content == "keep going"
+
+
+async def test_steer_cap_synthesizes_the_closing_report(workspace: Path):
+    """When items wait past the delivery ceiling, the model node ends the
+    run with a machine-written report instead of another model call."""
+    model = FakeToolCallingModel(responses=[AIMessage("must never be reached")])
+    graph = build_agent(model, workspace, steer_inbox=_CappedSteerInbox())
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")]},
+        {
+            "recursion_limit": RECURSION_LIMIT,
+            "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"},
+        },
+    )
+    assert len(result["messages"]) == 2  # the task and the report, nothing else
+    report = result["messages"][-1]
+    assert isinstance(report, AIMessage)
+    assert report.additional_kwargs.get("run_termination") == "steer"
+    assert "steering budget" in report.content
+    assert "16 steered" in report.content
+
+
+# --- resolved-path defense in depth: aliases the lexical globs cannot see ---
+
+
+def _short_name(path: Path) -> str:
+    """The 8.3 short name of one path's last component, as the filesystem
+    spells it (``ID_ED2~1`` for ``id_ed25519``)."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(260)
+    count = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    return Path(buffer.value).name if count else path.name
+
+
+def _short_name_or_skip(path: Path) -> str:
+    if sys.platform != "win32":
+        pytest.skip("8.3 short names are a Windows filesystem feature")
+    short = _short_name(path)
+    if short.lower() == path.name.lower():
+        pytest.skip("this volume has 8.3 short names disabled")
+    return short
+
+
+async def test_short_name_alias_of_key_file_denied_through_resolved_form(
+    workspace: Path,
+):
+    """An 8.3 short name opens the long-named file it aliases; the
+    permission gate resolves the alias and denies key material - in
+    every mode, here under yolo where plain reads are allowed."""
+    (workspace / "id_ed25519").write_text("PRIVATE KEY MATERIAL", encoding="utf-8")
+    short = _short_name_or_skip(workspace / "id_ed25519")
+    messages = await _run(
+        [
+            AIMessage("", tool_calls=[_call("c1", path=short)]),
+            AIMessage("done"),
+        ],
+        workspace,
+        policy=PermissionPolicy(mode="yolo"),
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+    payload = json.loads(result.content)
+    assert payload["error"]["code"] == "PERMISSION_DENIED"
+    assert "sensitive:key-material:resolved" in payload["error"]["message"]
+    assert "id_ed25519" in payload["error"]["message"]
+
+
+async def test_short_name_alias_of_env_file_asks_through_resolved_form(
+    workspace: Path,
+):
+    """The env-file ask layer sees the resolved form too: reading the
+    8.3 alias of ``.env`` asks (denied as unasked here) instead of
+    riding yolo's read allowance."""
+    (workspace / ".env").write_text("SECRET=1", encoding="utf-8")
+    short = _short_name_or_skip(workspace / ".env")
+    messages = await _run(
+        [
+            AIMessage("", tool_calls=[_call("c1", path=short)]),
+            AIMessage("done"),
+        ],
+        workspace,
+        policy=PermissionPolicy(mode="yolo"),
+    )
+    result = messages[2]
+    assert isinstance(result, ToolMessage)
+    assert result.status == "error"
+    payload = json.loads(result.content)
+    assert payload["error"]["code"] == "PERMISSION_DENIED"
+    assert "sensitive:env-file" in payload["error"]["message"]
+    assert "approval required" in payload["error"]["message"]
+
+
+class _LexicalOnlyPolicy(PermissionPolicy):
+    """Simulates the gate missing the alias: decide ignores the resolved
+    form, so only the executor's last-word recheck can stop the call."""
+
+    def decide(self, tool_name, args, resolved_path=""):  # noqa: ARG002
+        return super().decide(tool_name, args)
+
+
+async def test_executor_rechecks_resolved_key_material_even_when_the_gate_missed(
+    workspace: Path,
+):
+    """Belt and braces: even if the permission verdict allowed the call
+    (here: a policy that never saw the resolved form), the executor
+    refuses a path whose filesystem-resolved target is key material."""
+    (workspace / "id_ed25519").write_text("PRIVATE KEY MATERIAL", encoding="utf-8")
+    short = _short_name_or_skip(workspace / "id_ed25519")
+    graph = build_agent(
+        FakeToolCallingModel(
+            responses=[
+                AIMessage("", tool_calls=[_call("c1", path=short)]),
+                AIMessage("done"),
+            ]
+        ),
+        workspace,
+        policy=_LexicalOnlyPolicy(mode="yolo"),
+    )
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")]},
+        {
+            "recursion_limit": RECURSION_LIMIT,
+            "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"},
+        },
+    )
+    tool_result = result["messages"][2]
+    assert isinstance(tool_result, ToolMessage)
+    assert tool_result.status == "error"
+    payload = json.loads(tool_result.content)
+    assert payload["error"]["code"] == "PERMISSION_DENIED"
+    assert "after resolving the path" in payload["error"]["message"]
+    assert "sensitive:key-material:resolved" in payload["error"]["message"]
+
+
+async def test_executor_rechecks_key_material_for_lsp_file_arguments(
+    workspace: Path,
+):
+    """The same last-word recheck for the language-server tools, whose
+    target rides the ``file`` argument instead of ``path``: an alias
+    spelling the gate never resolved is still refused by the executor,
+    and refused before any tool coroutine runs - nothing is sent to a
+    server."""
+    (workspace / "id_ed25519").write_text("PRIVATE KEY MATERIAL", encoding="utf-8")
+    (workspace / "main.py").write_text("x = 1\n", encoding="utf-8")
+    short = _short_name_or_skip(workspace / "id_ed25519")
+    graph = build_agent(
+        FakeToolCallingModel(
+            responses=[
+                AIMessage(
+                    "", tool_calls=[_call("c1", "lsp_diagnostics", file=short)]
+                ),
+                AIMessage("done"),
+            ]
+        ),
+        workspace,
+        policy=_LexicalOnlyPolicy(mode="yolo"),
+    )
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")]},
+        {
+            "recursion_limit": RECURSION_LIMIT,
+            "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"},
+        },
+    )
+    tool_result = result["messages"][2]
+    assert isinstance(tool_result, ToolMessage)
+    assert tool_result.status == "error"
+    payload = json.loads(tool_result.content)
+    assert payload["error"]["code"] == "PERMISSION_DENIED"
+    assert "sensitive:key-material:resolved" in payload["error"]["message"]
+
+
+async def test_web_search_key_falls_back_to_process_settings(workspace: Path, monkeypatch):
+    """The web tools seam: build_agent passes an explicit key through,
+    and a None key falls back to the process settings, so a configured
+    environment enables search without every caller threading the key -
+    an empty explicit key stays empty and registers the degradation."""
+    import alkaid.agent.graph as graph_module
+
+    seen: list[object] = []
+    real_make_web_tools = graph_module.make_web_tools
+
+    def spy(key, **kwargs):
+        seen.append(key)
+        return real_make_web_tools(key, **kwargs)
+
+    monkeypatch.setattr(graph_module, "make_web_tools", spy)
+
+    class _Settings:
+        bocha_api_key = SecretStr("from-settings")
+
+    monkeypatch.setattr(graph_module, "get_settings", lambda: _Settings())
+
+    for explicit in ("explicit-key", None):
+        build_agent(FakeToolCallingModel(responses=[AIMessage("ok")]), workspace,
+                    bocha_api_key=explicit)
+    build_agent(FakeToolCallingModel(responses=[AIMessage("ok")]), workspace)
+    assert seen == ["explicit-key", "from-settings", "from-settings"]
+
+
+async def test_unexpected_tool_exception_returns_error_and_closes_ledger(workspace: Path):
+    @tool("write_file")
+    async def exploding_write(path: str) -> str:
+        """Pretend to write a file while exercising an unexpected failure."""
+        raise RuntimeError(f"boom while writing {path}")
+
+    ledger = IntentLedger()
+    graph = build_agent(
+        FakeToolCallingModel(responses=[
+            AIMessage("", tool_calls=[_call("broken", name="write_file", path="x.txt")]),
+            AIMessage("handled"),
+        ]),
+        workspace,
+        policy=PermissionPolicy(mode="accept-edits"),
+        ledger=ledger,
+        tools=[exploding_write],
+    )
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")]},
+        {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": f"test-{uuid.uuid4().hex}"}},
+    )
+    tool_message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    assert tool_message.status == "error"
+    assert json.loads(tool_message.content)["error"]["code"] == "TOOL_ERROR"
+    records = ledger.records()
+    assert len(records) == 1
+    assert records[0].status == "done"
+    assert records[0].result_status == "error"
+    assert isinstance(result["messages"][-1], AIMessage)

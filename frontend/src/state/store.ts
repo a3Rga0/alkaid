@@ -8,7 +8,8 @@
 
 import { useSyncExternalStore } from 'react'
 import type { AlkaidEvent, RunStatus } from '../types/events'
-import type { RunRow, ThreadSummary } from '../types/api'
+import type { RunRow, SnapshotRecord, ThreadSummary } from '../types/api'
+import type { PendingQueueItem } from '../types/queue'
 import {
   applyEvents,
   applyRunRow,
@@ -16,6 +17,7 @@ import {
   forceRunTerminal,
   initialState,
   markSubmitted,
+  queueViewFromRows,
   type ThreadViewState,
 } from './reducer'
 
@@ -27,9 +29,16 @@ export type ConnectionState =
   | 'done'
   | 'closed'
 
+/** An actionable button attached to a banner (e.g. undoing a rollback). */
+export interface BannerAction {
+  label: string
+  run: () => void
+}
+
 export interface Banner {
   tone: 'error' | 'info'
   text: string
+  action?: BannerAction
 }
 
 export interface AppState {
@@ -39,6 +48,8 @@ export interface AppState {
   byThread: Record<string, ThreadViewState>
   connection: ConnectionState
   banner: Banner | null
+  /** True while a snapshot restore is in flight; every rollback entry disables. */
+  restoreBusy: boolean
 }
 
 class Store {
@@ -49,6 +60,7 @@ class Store {
     byThread: {},
     connection: 'idle',
     banner: null,
+    restoreBusy: false,
   }
 
   private listeners = new Set<() => void>()
@@ -86,6 +98,36 @@ class Store {
 
   setBanner(banner: Banner | null): void {
     this.set({ banner })
+  }
+
+  setRestoreBusy(busy: boolean): void {
+    this.set({ restoreBusy: busy })
+  }
+
+  /** Replace one thread's REST-sourced snapshot index (see reducer notes). */
+  setSnapshots(threadId: string, snapshots: SnapshotRecord[]): void {
+    this.ensureThread(threadId)
+    this.set((s) => ({
+      byThread: {
+        ...s.byThread,
+        [threadId]: { ...s.byThread[threadId], snapshots },
+      },
+    }))
+  }
+
+  /**
+   * Replace one thread's pending queue with the REST listing. The server
+   * owns the queue; the queue.* events keep this view in step live, and
+   * this pull is the baseline a fresh page cannot derive from them.
+   */
+  setQueue(threadId: string, items: PendingQueueItem[]): void {
+    this.ensureThread(threadId)
+    this.set((s) => ({
+      byThread: {
+        ...s.byThread,
+        [threadId]: { ...s.byThread[threadId], queue: queueViewFromRows(items) },
+      },
+    }))
   }
 
   threadState(threadId: string): ThreadViewState {

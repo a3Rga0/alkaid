@@ -6,6 +6,13 @@
  * exponential backoff, and reopens with `?after=<last seen seq>`. Incoming
  * events are deduplicated by `seq`, and a jump in `seq` is reported through
  * `onGap` so the caller can backfill from the thread-events JSON endpoint.
+ *
+ * A stream may carry `task.*` events stamped with a run_id other than the
+ * streamed run: a background terminal task can outlive the run that spawned
+ * it, and the server fans its terminal event out to the thread's current
+ * live subscribers. `seq` is thread-scoped, so ordering and dedup stay
+ * correct regardless of which run produced an event; a gap triggers the
+ * usual backfill.
  */
 
 import { EVENT_TYPES, isTerminalEvent, parseEvent, type AlkaidEvent } from '../types/events'
@@ -30,6 +37,19 @@ export type EventSourceFactory = (url: string) => EventSourceLike
 
 const defaultFactory: EventSourceFactory = (url) => new EventSource(url)
 
+/** Extract the seq from a frame that failed validation, if it carries one. */
+function rejectedFrameSeq(raw: string): number | null {
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (typeof value !== 'object' || value === null) return null
+  const seq = (value as { seq?: unknown }).seq
+  return typeof seq === 'number' && Number.isFinite(seq) ? seq : null
+}
+
 export interface RunStreamOptions {
   url: (runId: string, after: number) => string
   onEvent: (event: AlkaidEvent) => void
@@ -47,6 +67,7 @@ export class RunStream {
   private lastSeq = 0
   private attempts = 0
   private finished = false
+  private generation = 0
 
   constructor(opts: RunStreamOptions) {
     this.opts = { maxBackoffMs: 5000, ...opts }
@@ -54,49 +75,82 @@ export class RunStream {
 
   /** Start (or restart after close) streaming `runId` from `after`. */
   open(runId: string, after: number): void {
+    ++this.generation
     this.runId = runId
     this.lastSeq = after
     this.attempts = 0
     this.finished = false
     this.clearTimer()
     this.es?.close()
+    this.es = null
     this.connect()
   }
 
   /** Stop for good; no reconnection is scheduled afterwards. */
   close(): void {
+    ++this.generation
+    this.finished = true
+    this.runId = null
     this.clearTimer()
     this.es?.close()
     this.es = null
     this.emit('closed')
   }
 
+  /** Close only if this stream still belongs to `runId`. */
+  closeRun(runId: string): void {
+    if (this.runId === runId) this.close()
+  }
+
   private connect(): void {
     if (this.runId === null || this.finished) return
+    const generation = this.generation
     this.emit('connecting')
     const es = (this.opts.createEventSource ?? defaultFactory)(this.opts.url(this.runId, this.lastSeq))
     this.es = es
+    const isCurrent = (): boolean =>
+      this.generation === generation && this.es === es && !this.finished
     es.onopen = () => {
-      this.emit('open')
+      if (isCurrent()) this.emit('open')
     }
     es.onerror = () => {
       es.close()
-      if (this.es === es) this.es = null
-      if (this.finished) return
+      if (!isCurrent()) return
+      this.es = null
       const delay = Math.min(1000 * 2 ** this.attempts, this.opts.maxBackoffMs)
       this.attempts += 1
       this.emit('reconnecting')
-      this.timer = setTimeout(() => this.connect(), delay)
+      this.timer = setTimeout(() => {
+        if (this.generation === generation && !this.finished) this.connect()
+      }, delay)
     }
     for (const type of EVENT_TYPES) {
       es.addEventListener(type, (ev) => {
+        if (!isCurrent()) return
         const data = (ev as { data?: string }).data
         if (data === undefined) return
         const event = parseEvent(data)
-        if (event === null) return
+        if (event === null) {
+          this.advancePastRejected(rejectedFrameSeq(data))
+          return
+        }
         this.handle(event)
       })
     }
+  }
+
+  /**
+   * A frame rejected by parseEvent never reaches the reducer, but its seq
+   * still advances the reconnect cursor so the server does not replay it
+   * forever. Frames without a usable seq leave the cursor untouched.
+   */
+  private advancePastRejected(seq: number | null): void {
+    if (seq === null || seq <= this.lastSeq) return
+    // Mirror accepted frames: a jump over unseen seqs is still a gap.
+    if (this.lastSeq > 0 && seq > this.lastSeq + 1) {
+      this.opts.onGap?.(this.lastSeq, seq)
+    }
+    this.lastSeq = seq
   }
 
   private handle(event: AlkaidEvent): void {

@@ -47,9 +47,20 @@ class AgentState(TypedDict):
     approval, a replayed crash) keeps its count instead of starting over;
     the model node resets it to zero whenever a fresh user message starts
     a new turn.
+
+    ``budget_exceeded`` is the token/cost budget's stop flag: the context
+    gate sets it once the run's cumulative usage crossed the configured
+    ceiling, and the router reads it to end the run with the synthesized
+    budget report. Like ``tool_rounds`` it carries no reducer, rides the
+    checkpoint, and is re-armed to False by the model node whenever a
+    fresh user message starts a new turn - a later run of the same
+    thread must not inherit the spent flag of a run whose budget was
+    raised since. Readers use ``state.get`` so checkpoints written
+    before the key existed keep working.
     """
 
     messages: Annotated[list[AnyMessage], add_messages]
     pending_decisions: dict[str, dict]
     todos: Annotated[list[dict], replace_todos]
     tool_rounds: int
+    budget_exceeded: bool

@@ -1,5 +1,5 @@
 import type React from 'react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ApprovalDecision } from '../types/api'
 import type { ApprovalItem, ToolCallView } from '../state/reducer'
 import { ShieldIcon } from './icons'
@@ -12,6 +12,14 @@ import { ShieldIcon } from './icons'
  * itself are shown verbatim, replayed ones are inferred from tool activity
  * (a denied call never produces `tool.started`).
  */
+const SUBMIT_REENABLE_MS = 3000
+/**
+ * How long the buttons stay locked after a submit. The card folds into its
+ * answered summary as soon as the store takes the receipt; a failed
+ * round-trip leaves it pending, so the guard releases itself instead of
+ * locking the user out of retrying.
+ */
+
 export function ApprovalCard(props: {
   item: ApprovalItem
   toolCalls: Record<string, ToolCallView>
@@ -20,6 +28,26 @@ export function ApprovalCard(props: {
   const { item, toolCalls, onSubmit } = props
   const [choices, setChoices] = useState<Record<string, 'allow' | 'deny'>>({})
   const [remember, setRemember] = useState<Record<string, boolean>>({})
+  const [submitting, setSubmitting] = useState(false)
+  const reenableRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (reenableRef.current !== null) window.clearTimeout(reenableRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (item.end !== null) setSubmitting(false)
+  }, [item.end])
+
+  const submit = (decisions: ApprovalDecision[]): void => {
+    if (submitting) return
+    setSubmitting(true)
+    onSubmit(decisions)
+    if (reenableRef.current !== null) window.clearTimeout(reenableRef.current)
+    reenableRef.current = window.setTimeout(() => setSubmitting(false), SUBMIT_REENABLE_MS)
+  }
 
   if (item.end === 'run-ended') {
     return (
@@ -117,10 +145,18 @@ export function ApprovalCard(props: {
         </div>
       ))}
       <div className="approval-actions">
-        <button className="btn primary" onClick={() => onSubmit(build('allow'))}>
+        <button
+          className="btn primary"
+          onClick={() => submit(build('allow'))}
+          disabled={submitting}
+        >
           提交
         </button>
-        <button className="btn danger" onClick={() => onSubmit(build('deny'))}>
+        <button
+          className="btn danger"
+          onClick={() => submit(build('deny'))}
+          disabled={submitting}
+        >
           全部拒绝
         </button>
       </div>

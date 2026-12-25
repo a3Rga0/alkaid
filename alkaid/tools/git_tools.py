@@ -37,6 +37,7 @@ from pathlib import Path
 
 from langchain_core.tools import StructuredTool
 
+from alkaid.runtime.process_env import sanitized_child_env
 from alkaid.tools._cage import rel_posix, safe_resolve, tool_error
 
 GIT_TOOL_NAMES = frozenset({"git_status", "git_diff"})
@@ -62,12 +63,14 @@ _NO_OPTIONAL_LOCKS = "--no-optional-locks"
 rewriting .git/index as an opportunistic refresh."""
 
 
-def _resolve_git() -> str:
+def resolve_git() -> str:
     """Locate the git executable, refusing shim scripts.
 
     A ``.bat``/``.cmd`` wrapper on PATH is not the git binary; running a
     shell script with model-adjacent arguments is a surface this toolset
     does not want, so the shim is treated as git being unavailable.
+    Public so the worktree manager can locate the same binary under the
+    same refusal rule instead of re-deriving its own lookup.
     """
     exe = shutil.which("git")
     if exe is None:
@@ -90,13 +93,22 @@ def _truncate_middle(text: str) -> tuple[str, bool]:
 
 
 def _run_git(root: Path, *argv: str) -> subprocess.CompletedProcess[bytes]:
-    """Run one fixed-argv git command in the workspace root."""
+    """Run one fixed-argv git command in the workspace root.
+
+    The child inherits no credential-shaped variable from the server: a git
+    view observes the working tree, it never needs the provider keys or
+    authentication agents the parent process happens to hold.
+    """
     command = [
-        _resolve_git(), _NO_OPTIONAL_LOCKS, *_BASE_CONFIG, *argv,
+        resolve_git(), _NO_OPTIONAL_LOCKS, *_BASE_CONFIG, *argv,
     ]
     try:
         return subprocess.run(
-            command, cwd=str(root), capture_output=True, timeout=GIT_TIMEOUT_S
+            command,
+            cwd=str(root),
+            capture_output=True,
+            timeout=GIT_TIMEOUT_S,
+            env=sanitized_child_env(),
         )
     except subprocess.TimeoutExpired:
         raise tool_error(

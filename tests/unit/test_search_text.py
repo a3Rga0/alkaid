@@ -81,6 +81,34 @@ def test_basic_search_reports_every_matched_line(root: Path):
     assert all(m["line_truncated"] is False for m in result["matches"])
 
 
+def test_broad_search_filters_sensitive_hits_and_discloses_count(root: Path):
+    (root / ".env").write_text("needle=environment-secret\n", encoding="utf-8")
+    (root / "id_rsa").write_text("needle private-key\n", encoding="utf-8")
+
+    for glob_filter in ("", "*", "**"):
+        result = _search_text(root, "needle", "", glob_filter, 50, 0, False)
+        assert [(m["path"], m["line_number"]) for m in result["matches"]] == EXPECTED_BASIC
+        assert result["sensitive_filtered"] == 2
+        assert "2 sensitive matched lines filtered" in result["note"]
+
+
+def test_explicit_env_glob_retains_hits_after_permission_approval(root: Path):
+    (root / ".env").write_bytes(b"needle=approved-for-this-call\n")
+    (root / "id_rsa").write_bytes(b"needle private-key\n")
+
+    env = _search_text(root, "needle", "", ".env*", 50, 0, False)
+    assert [(m["path"], m["line"]) for m in env["matches"]] == [
+        (".env", "needle=approved-for-this-call")
+    ]
+    assert env["sensitive_filtered"] == 0
+
+    # Key material remains tool-layer denied even for a direct body call that
+    # bypassed the permission gate in a unit test or an embedding application.
+    key = _search_text(root, "needle", "", "id_*", 50, 0, False)
+    assert key["matches"] == []
+    assert key["sensitive_filtered"] == 1
+
+
 def test_fallback_engine_matches_the_available_one(root: Path, monkeypatch):
     """With ripgrep forced unavailable the walker must return the same hits."""
     natural = _search_text(root, "needle", "", "", 50, 0, False)

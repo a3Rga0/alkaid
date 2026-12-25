@@ -1,6 +1,9 @@
 # environments & secrets
 .venv/
+.venv-alkaid/
 .env
+.env.*
+!.env.example
 
 # python
 __pycache__/

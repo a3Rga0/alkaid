@@ -36,6 +36,12 @@ from pathlib import Path, PurePath
 
 from langchain_core.tools import StructuredTool, ToolException
 
+from alkaid.permissions.policy import (
+    search_glob_is_broad,
+    search_glob_names_env_file,
+    sensitive_path_kind,
+)
+from alkaid.runtime.process_env import sanitized_child_env
 from alkaid.tools._cage import (
     decode,
     normcase_plain,
@@ -588,7 +594,11 @@ def _rg_search(
     argv += ["--", "."]
     try:
         completed = subprocess.run(
-            argv, cwd=str(base), capture_output=True, timeout=SEARCH_TIMEOUT_S
+            argv,
+            cwd=str(base),
+            capture_output=True,
+            timeout=SEARCH_TIMEOUT_S,
+            env=sanitized_child_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         raise _RgError(f"{type(e).__name__}: {e}") from None
@@ -742,6 +752,35 @@ def _search_text(
         # uniform post-filter: the include rule lives here, not in ripgrep,
         # so the two engines cannot drift apart
         hits = [hit for hit in hits if _filter_matches(hit[0], glob_filter)]
+
+    # The permission gate sees the proposed include filter, not the concrete
+    # files a default or wide search eventually hits. Key material is never
+    # returned. Environment files are filtered unless the filter itself names
+    # them - the shape the gate asks about, and the only one the user can have
+    # approved. A narrow filter that merely reaches an environment file
+    # without naming one ("config/*", "*.local") keeps its hits filtered:
+    # nothing asked the user about those.
+    retain_explicit_env = (
+        bool(glob_filter)
+        and not search_glob_is_broad(glob_filter)
+        and search_glob_names_env_file(glob_filter)
+    )
+    visible_hits: list[tuple[str, int]] = []
+    sensitive_filtered = 0
+    for hit in hits:
+        sensitive_kind = sensitive_path_kind(hit[0])
+        if sensitive_kind == "deny" or (
+            sensitive_kind == "ask" and not retain_explicit_env
+        ):
+            sensitive_filtered += 1
+        else:
+            visible_hits.append(hit)
+    hits = visible_hits
+    if sensitive_filtered:
+        notes.append(
+            f"{sensitive_filtered} sensitive matched lines filtered; "
+            "use an explicit environment-file glob and approval for .env content"
+        )
     total = len(hits)
 
     truncated = len(hits) > max_results
@@ -821,6 +860,7 @@ def _search_text(
         "matches": matches,
         "matches_returned": len(matches),
         "total_matched": total,
+        "sensitive_filtered": sensitive_filtered,
         "truncated": truncated,
         "note": "; ".join(notes) or None,
     }
@@ -843,8 +883,11 @@ def make_search_text_tool(root: str | Path) -> StructuredTool:
         Returns a JSON object: pattern, path, glob, engine ("rg" or
         "python"), matches (each with path, line_number, a preview of the
         line, line_truncated, and optional context), matches_returned,
-        total_matched, truncated, note. Symbolic links are not followed.
-        Failures come back as {"error": {"code": ..., "message": ...}}.
+        total_matched, sensitive_filtered, truncated, note. Broad searches
+        filter key material and environment files and disclose the filtered
+        hit count; a narrow .env glob still requires the permission gate's
+        approval. Symbolic links are not followed. Failures come back as
+        {"error": {"code": ..., "message": ...}}.
 
         Args:
             pattern: Python `re` regular expression, matched line by line.

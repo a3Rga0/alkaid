@@ -11,9 +11,11 @@ uv run python -m alkaid.server   # backend on 127.0.0.1:8000
 cd frontend && npm install && npm run dev   # Vite dev server on 5173
 ```
 
-The backend's CORS allowlist already covers `http://localhost:5173` and
-`http://127.0.0.1:5173`, so the dev server talks to the API directly. Point
-`VITE_API_BASE` at a different base URL if needed.
+The dev server proxies `/api` to the backend on `127.0.0.1:8000`, so the SPA
+talks to the API same-origin and needs no CORS setup. Point `VITE_API_BASE`
+at a different base URL to bypass the proxy. When the backend runs with
+`ALKAI_SERVER_TOKEN` set, export the same value in the Vite process: the
+proxy forwards it as `x-alkaid-token`.
 
 ## Scripts
 

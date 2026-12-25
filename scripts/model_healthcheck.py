@@ -210,8 +210,12 @@ def probe_candidate(name: str, spec: dict) -> dict:
     model = os.environ.get(spec["model_env"], "") or spec["defaults"].get("model", "")
     # A .env file feeds the Settings fields, never os.environ, so fall back to
     # the configured key/model when this candidate targets the same endpoint.
-    if not key and s.api_key and _same_endpoint(s.base_url, spec["defaults"]["base_url"]):
-        key = s.api_key
+    if (
+        not key
+        and s.api_key.get_secret_value()
+        and _same_endpoint(s.base_url, spec["defaults"]["base_url"])
+    ):
+        key = s.api_key.get_secret_value()
         model = model or s.model
     if not key:
         return {"skipped": f"no {spec['key_env']} in environment and no matching ALKAI_API_KEY"}

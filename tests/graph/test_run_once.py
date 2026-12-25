@@ -704,3 +704,53 @@ def test_main_reports_a_workspace_mismatch_as_usage_error(
     assert rc == 2
     err = capsys.readouterr().err
     assert "belongs to workspace" in err
+
+
+async def test_durable_run_carries_profile_context_limits(tmp_path: Path, monkeypatch):
+    """A durable CLI run resolves the profile chain the server would and
+    hands its context limits to the runner: the run records the
+    activated profile's window instead of the environment default."""
+    from alkaid.agent.events import EventStore
+    from alkaid.runtime.storage import AppSettingsStore, ModelProfileStore
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db = tmp_path / "limits.db"
+    profiles = ModelProfileStore(str(db))
+    try:
+        profiles.upsert(
+            "pro",
+            label="Pro",
+            model="pro-model",
+            base_url="https://p/v1",
+            api_key=None,
+            extra_body=None,
+            context_window=131_072,
+            max_output_tokens=None,
+            compaction_ratio=None,
+            fallback_profile=None,
+            input_price_per_million=None,
+            output_price_per_million=None,
+        )
+    finally:
+        profiles.close()
+    settings_store = AppSettingsStore(str(db))
+    try:
+        settings_store.set_many({"model_profile": "pro"})
+    finally:
+        settings_store.close()
+
+    fake = FakeToolCallingModel(responses=[AIMessage("done")])
+    monkeypatch.setattr("alkaid.agent.run_once.build_chat_model", lambda settings=None: fake)
+
+    await run_task("hi", workspace=str(ws), thread_id="t-limits", db_path=db)
+
+    store = EventStore(str(db))
+    try:
+        started = [
+            e for e in store.events_for_thread("t-limits") if e["type"] == "run.started"
+        ]
+    finally:
+        store.close()
+    assert started, "the durable run recorded no start event"
+    assert started[0]["context_window"] == 131_072
